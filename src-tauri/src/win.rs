@@ -1,0 +1,198 @@
+//! Small safe wrappers around the Win32 calls LazyPhi needs.
+//!
+//! Every coordinate here is a *physical* pixel: the process is made
+//! Per-Monitor-V2 DPI aware before any window exists, so with 125 % / 150 %
+//! scaling the numbers the user picks are exactly what SendInput uses.
+
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    SRCCOPY,
+};
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowRect, SetCursorPos, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+/// Marker put in `dwExtraInfo` of every event LazyPhi injects so our own
+/// hooks can tell our events apart from the user's real input.
+pub const INJECT_MARKER: usize = 0x4C5A_5048; // 'LZPH'
+
+pub fn enable_dpi_awareness() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub struct HighResTimer;
+
+impl HighResTimer {
+    /// Raises the system timer resolution to 1 ms for as long as it lives.
+    pub fn new() -> Self {
+        unsafe { timeBeginPeriod(1) };
+        HighResTimer
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
+pub fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+pub fn set_cursor_pos(x: i32, y: i32) {
+    unsafe { SetCursorPos(x, y) };
+}
+
+/// (left, top, width, height) of the whole virtual desktop, physical px.
+pub fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+pub fn key_down_now(vk: i32) -> bool {
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+pub fn window_rect(hwnd: isize) -> RECT {
+    let mut r: RECT = unsafe { zeroed() };
+    unsafe { GetWindowRect(hwnd as _, &mut r) };
+    r
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Rects of the taskbar and the tray overflow popup (used to drop the click
+/// that stopped a recording from the tray icon).
+pub fn tray_rects() -> Vec<RECT> {
+    let mut out = Vec::new();
+    for class in ["Shell_TrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"] {
+        let cls = wide(class);
+        let h = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if !h.is_null() {
+            out.push(window_rect(h as isize));
+        }
+    }
+    out
+}
+
+pub fn rect_contains(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// Capture a physical-pixel rectangle of the screen as top-down BGRA.
+pub fn capture_screen(left: i32, top: i32, width: i32, height: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; (width.max(0) * height.max(0) * 4) as usize];
+    if width <= 0 || height <= 0 {
+        return buf;
+    }
+    unsafe {
+        let screen = GetDC(null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(mem, bmp as _);
+        BitBlt(mem, 0, 0, width, height, screen, left, top, SRCCOPY | CAPTUREBLT);
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        };
+        GetDIBits(mem, bmp, 0, height as u32, buf.as_mut_ptr() as _, &mut bmi, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+    }
+    buf
+}
+
+/// RGB of one physical screen pixel.
+pub fn pixel_color(x: i32, y: i32) -> (u8, u8, u8) {
+    let b = capture_screen(x, y, 1, 1);
+    (b[2], b[1], b[0])
+}
+
+pub fn hex(c: (u8, u8, u8)) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+}
+
+pub fn parse_hex(s: &str) -> (u8, u8, u8) {
+    let s = s.trim_start_matches('#');
+    if s.len() != 6 {
+        return (0, 0, 0);
+    }
+    let p = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(0);
+    (p(0), p(2), p(4))
+}
+
+/// Tiny xorshift RNG (no extra dependency needed for jitter / random waits).
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Rng(seed | 1)
+    }
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    /// Uniform float in [0, 1).
+    pub fn f64(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    /// Uniform integer in [-n, n].
+    pub fn spread(&mut self, n: i64) -> i64 {
+        if n <= 0 {
+            return 0;
+        }
+        (self.next() % (2 * n as u64 + 1)) as i64 - n
+    }
+}
+
+/// Display scale (1.0 = 100 %, 1.25 = 125 %) of the monitor under a point.
+pub fn scale_at(x: i32, y: i32) -> f64 {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        dx as f64 / 96.0
+    }
+}
