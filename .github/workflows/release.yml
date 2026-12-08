@@ -1,0 +1,80 @@
+# Builds LazyPhi on every push and pull request (download it from the run's
+# "Artifacts"), and publishes a GitHub Release when a version tag is pushed:
+#
+#   git tag v2.1.0
+#   git push origin v2.1.0
+#
+# The tag's number becomes the app version, so tauri.conf.json never needs a
+# manual bump for a release.
+name: Build & release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create the release
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Use the tag as the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $f = "src-tauri/tauri.conf.json"
+          $json = Get-Content $f -Raw
+          $json = [regex]::Replace($json, '"version":\s*"[^"]+"', "`"version`": `"$v`"", 1)
+          Set-Content $f $json -NoNewline
+          Write-Host "Building version $v"
+
+      - name: Build (portable exe + installer)
+        run: npx tauri build
+
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item src-tauri/target/release/lazyphi.exe out/LazyPhi.exe
+          Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe out/
+          Get-ChildItem out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LazyPhi-windows-x64
+          path: out/*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LazyPhi ${{ github.ref_name }}
+          files: out/*
+          generate_release_notes: true

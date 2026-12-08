@@ -3,7 +3,7 @@ import { reactive, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, type HotkeyStatus, type PickedPoint, type Settings } from "./api";
-import { DEFAULT_PLAYBACK, newAction, normalize, SPECS, validate, type Action, type Playback } from "./specs";
+import { DEFAULT_PLAYBACK, newAction, normalize, rawEvents, SPECS, validate, type Action, type Playback } from "./specs";
 import { recordingToSteps } from "./convert";
 
 export type Sheet = null | "add" | "points" | "recording";
@@ -47,6 +47,7 @@ export const store = reactive({
   confirm: null as ConfirmReq | null,
   canUndo: false,
   canRedo: false,
+  onboarding: false,
 });
 
 // ================================================================== history
@@ -154,14 +155,14 @@ export function update(row: number, key: string, value: any, merge = true) {
   const a = store.actions[row];
   if (!a || a[key] === value) return;
   checkpoint(merge ? `${row}:${key}` : null);
-  store.actions[row] = { ...a, [key]: value };
+  store.actions[row] = rawEvents({ ...a, [key]: value });
   changed();
 }
 
 export function patch(row: number, values: Record<string, any>) {
   if (!store.actions[row]) return;
   checkpoint();
-  store.actions[row] = { ...store.actions[row], ...values };
+  store.actions[row] = rawEvents({ ...store.actions[row], ...values });
   changed();
 }
 
@@ -421,6 +422,15 @@ function addRecent(path: string) {
   saveSettings();
 }
 
+/** Close the first-start tour and remember it was seen. */
+export function finishOnboarding() {
+  store.onboarding = false;
+  if (store.settings && !store.settings.onboarded) {
+    store.settings.onboarded = true;
+    saveSettings();
+  }
+}
+
 export async function saveSettings() {
   if (!store.settings) return;
   store.hotkeys = await api.setSettings({ ...store.settings });
@@ -449,6 +459,7 @@ let syncTimer: number | undefined;
 
 export async function init() {
   store.settings = await api.getSettings();
+  if (!store.settings.onboarded) store.onboarding = true;
   store.hotkeys = await api.hotkeyStatus();
   const st = await api.status();
   store.engine = st.state as any;
@@ -465,7 +476,9 @@ export async function init() {
   );
 
   await listen<string>("engine-state", (e) => (store.engine = e.payload as any));
-  await listen<number>("engine-step", (e) => (store.current = e.payload));
+  await listen<number>("engine-step", (e) => {
+    if (store.engine !== "idle") store.current = e.payload; // ignore a late update after stop
+  });
   await listen<{ it: number; total: number }>("engine-iter", (e) => (store.iter = e.payload));
   await listen<string>("engine-finished", (e) => {
     store.current = -1;
@@ -473,10 +486,10 @@ export async function init() {
   });
   await listen<any>("rec-state", (e) => (store.rec = e.payload));
   await listen<any>("rec-done", (e) => {
-    const { events, start, mode } = e.payload;
+    const { events, start, mode, smooth } = e.payload;
     if (!events.length) return toast("info", "Nothing was recorded.");
     const n = store.actions.filter((a) => a.type === "recording").length + 1;
-    const a = newAction("recording", { events, start, mode, name: `Recording ${n}` });
+    const a = newAction("recording", { events, start, mode, smooth: !!smooth, name: `Recording ${n}` });
     insert(insertPos(), [a]);
     toast("ok", `Recorded ${events.length} events`);
   });

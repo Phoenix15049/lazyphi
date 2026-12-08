@@ -137,13 +137,13 @@ const modes: { v: "times" | "forever" | "duration"; icon: any; label: string }[]
           <button
             v-for="m in modes"
             :key="m.v"
-            class="flex items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium transition-all"
-            :class="store.playback.repeat_mode === m.v ? 'bg-card-3 text-fg shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]' : 'text-muted hover:text-fg'"
-            :title="m.label"
+            class="flex items-center gap-1 rounded-[6px] text-[11.5px] font-medium transition-all"
+            :class="store.playback.repeat_mode === m.v ? 'bg-card-3 px-2 text-fg shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]' : 'px-1.5 text-muted hover:text-fg'"
+            :title="store.playback.repeat_mode === m.v ? undefined : m.label"
             @click="setPlayback('repeat_mode', m.v)"
           >
-            <component :is="m.icon" :size="13" />
-            <span>{{ m.label }}</span>
+            <component :is="m.icon" :size="13" class="shrink-0" />
+            <span v-if="store.playback.repeat_mode === m.v">{{ m.label }}</span>
           </button>
         </div>
         <div class="min-w-0 flex-1">
@@ -173,7 +173,7 @@ const modes: { v: "times" | "forever" | "duration"; icon: any; label: string }[]
             @update:model-value="setPlayback('loop_delay_ms', $event)"
           />
         </div>
-        <div class="flex w-[86px] shrink-0 items-center" title="Playback speed">
+        <div class="flex w-[84px] shrink-0 items-center" title="Playback speed">
           <Gauge :size="14" class="mr-1 shrink-0 text-faint" />
           <NumberField
             :model-value="store.playback.speed"

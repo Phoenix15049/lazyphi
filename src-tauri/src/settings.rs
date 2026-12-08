@@ -22,9 +22,11 @@ pub struct Settings {
     pub rec_clicks: bool,
     pub rec_wheel: bool,
     pub rec_keys: bool,
-    pub rec_move_interval_ms: f64,
+    pub rec_precision: crate::recorder::Precision,
     pub rec_default_mode: String,
     pub always_on_top: bool,
+    /// The first-start tour was seen.
+    pub onboarded: bool,
     pub recent_files: Vec<String>,
     pub last_dir: String,
 }
@@ -48,9 +50,10 @@ impl Default for Settings {
             rec_clicks: true,
             rec_wheel: true,
             rec_keys: true,
-            rec_move_interval_ms: 0.0,
+            rec_precision: crate::recorder::Precision::Balanced,
             rec_default_mode: "absolute".into(),
             always_on_top: false,
+            onboarded: false,
             recent_files: Vec::new(),
             last_dir: String::new(),
         }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef, toRaw } from "vue";
 import { Eraser, Scissors, Timer, Trash2, X } from "lucide-vue-next";
 import { vkName } from "../lib/keys";
 import { patch, store } from "../lib/store";
@@ -7,7 +7,8 @@ import NumberField from "./ui/NumberField.vue";
 import Switch from "./ui/Switch.vue";
 
 const row = store.recordingRow;
-const events = ref<any[][]>(structuredClone(store.actions[row]?.events ?? []));
+// shallow: the list is always replaced as a whole, never mutated in place
+const events = shallowRef<any[][]>(structuredClone(toRaw(store.actions[row]?.events ?? [])));
 const showMoves = ref(false);
 const selected = ref<Set<number>>(new Set());
 const anchor = ref(-1);

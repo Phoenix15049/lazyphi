@@ -18,9 +18,10 @@ export interface Settings {
   rec_clicks: boolean;
   rec_wheel: boolean;
   rec_keys: boolean;
-  rec_move_interval_ms: number;
+  rec_precision: "high" | "balanced" | "smooth";
   rec_default_mode: string;
   always_on_top: boolean;
+  onboarded: boolean;
   recent_files: string[];
   last_dir: string;
 }
@@ -55,6 +56,9 @@ export const api = {
   captureKey: () => invoke<string | null>("capture_key"),
   cancelCapture: () => invoke("cancel_capture"),
   setKeyMonitor: (on: boolean) => invoke("set_key_monitor", { on }),
+  rehook: () => invoke("rehook"),
+  openUrl: (url: string) => invoke<boolean>("open_url", { url }),
+  pickColor: () => invoke<{ x: number; y: number; color: string; copied: boolean } | null>("pick_color"),
   moveCursor: (x: number, y: number) => invoke("move_cursor", { x, y }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
   writeFile: (path: string, contents: string) => invoke<void>("write_file", { path, contents }),

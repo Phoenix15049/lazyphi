@@ -19,6 +19,7 @@ import RecordingSheet from "./components/RecordingSheet.vue";
 import Overlays from "./components/Overlays.vue";
 import MenuHost from "./components/ui/MenuHost.vue";
 import TooltipHost from "./components/ui/TooltipHost.vue";
+import Onboarding from "./components/Onboarding.vue";
 
 const ready = ref(false);
 
@@ -37,6 +38,7 @@ function typing(e: KeyboardEvent) {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (store.onboarding) return; // the tour handles its own keys
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   // file shortcuts work everywhere
@@ -124,6 +126,9 @@ function onKey(e: KeyboardEvent) {
     </Transition>
 
     <Overlays />
+    <Transition name="ob">
+      <Onboarding v-if="store.onboarding && ready" />
+    </Transition>
     <MenuHost />
     <TooltipHost />
   </div>

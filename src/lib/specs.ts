@@ -1,7 +1,7 @@
 // Step schema. Every step is a plain JSON object with a `type`; the editor is
 // generated from these specs and the Rust engine executes the same objects.
 // The format is identical to LazyPhi 1 (.lzm files open in both).
-import type { Component } from "vue";
+import { markRaw, type Component } from "vue";
 import {
   ArrowDownToLine, ArrowUpDown, ArrowUpFromLine, Braces, CircleDot, Hand, Hourglass, Keyboard, KeyRound,
   MessageSquareText, MousePointer2, MousePointerClick, Move, Move3D, Pipette, Repeat, Type,
@@ -244,6 +244,7 @@ const list: Spec[] = [
       { key: "speed", label: "Speed", kind: "float", default: 1, min: 0.05, max: 50, step: 0.25, suffix: "×" },
       { key: "mode", label: "Movement", kind: "choice", default: "absolute", choices: [["absolute", "Positions"], ["relative", "Raw (games)"], ["none", "Clicks only"]], segmented: true, tip: "Positions: desktop & apps · Raw: 3D game camera · Clicks only: no cursor path" },
       { key: "restore_start", label: "Start where recorded", kind: "bool", default: true, visible: (a) => a.mode === "absolute" },
+      { key: "smooth", label: "Glide between points", kind: "bool", default: false, visible: (a) => a.mode === "absolute", tip: "Moves the cursor continuously between recorded points. On for Smooth-precision recordings." },
     ],
     describe: (a) => {
       const ev: any[] = a.events ?? [];
@@ -267,12 +268,22 @@ export function newAction(type: string, overrides: Record<string, any> = {}): Ac
     a[f.key] = structuredClone(f.default);
     if (f.kind === "point" && f.key2) a[f.key2] = 0;
   }
-  return Object.assign(a, overrides);
+  return rawEvents(Object.assign(a, overrides));
 }
 
 export function normalize(a: any): Action {
   if (!a || !SPECS[a.type]) throw new Error(`Unknown step type: ${a?.type}`);
-  return Object.assign(newAction(a.type), a);
+  return rawEvents(Object.assign(newAction(a.type), a));
+}
+
+/**
+ * Recorded events can be 100k+ small arrays. They are only ever replaced as
+ * a whole, never mutated, so keep them out of Vue's reactivity: no proxy per
+ * event (RAM) and no deep-watch walk over them on every edit (CPU).
+ */
+export function rawEvents<T extends Record<string, any>>(a: T): T {
+  if (Array.isArray(a.events)) markRaw(a.events);
+  return a;
 }
 
 export function title(a: Action): string {

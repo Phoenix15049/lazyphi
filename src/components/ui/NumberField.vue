@@ -68,28 +68,32 @@ function onBlur() {
 
 <template>
   <div
-    class="group relative flex items-center rounded-lg border border-line bg-bg/60 transition-[border-color,box-shadow] duration-150 hover:border-line-2 focus-within:border-accent/70 focus-within:shadow-[0_0_0_3px_rgb(124_92_255/0.15)]"
+    class="group relative flex min-w-0 items-center overflow-hidden rounded-lg border border-line bg-bg/60 transition-[border-color,box-shadow] duration-150 hover:border-line-2 focus-within:border-accent/70 focus-within:shadow-[0_0_0_3px_rgb(124_92_255/0.15)]"
     :class="compact ? 'h-7' : 'h-8'"
   >
     <span v-if="prefix" class="pointer-events-none shrink-0 pl-2 text-[11px] whitespace-nowrap text-faint">{{ prefix }}</span>
     <input
       :value="text"
       inputmode="decimal"
-      class="h-full w-full min-w-0 bg-transparent font-mono text-[12.5px] tabular-nums text-fg outline-none"
-      :class="prefix ? 'pl-1.5' : 'pl-2.5'"
+      size="1"
+      class="h-full min-w-0 flex-1 bg-transparent font-mono text-[12.5px] tabular-nums text-fg outline-none"
+      :class="[prefix ? 'pl-1.5' : 'pl-2.5', suffix ? 'pr-1' : 'pr-2']"
       @input="onInput"
       @focus="focused = true; ($event.target as HTMLInputElement).select()"
       @blur="onBlur"
       @keydown="onKey"
       @wheel="onWheel"
     />
-    <span v-if="suffix" class="pointer-events-none shrink-0 pr-1 text-[11px] whitespace-nowrap text-faint">{{ suffix }}</span>
-    <div class="flex h-full flex-col opacity-0 transition-opacity group-hover:opacity-100">
-      <button tabindex="-1" class="flex flex-1 items-center px-1 text-faint hover:text-fg" @click="bump(1, $event)">
-        <ChevronUp :size="11" :stroke-width="2.5" />
+    <span v-if="suffix" class="pointer-events-none shrink-0 pr-2 text-[11px] whitespace-nowrap text-faint">{{ suffix }}</span>
+    <!-- stepper: overlays the right edge on hover, takes no layout space -->
+    <div
+      class="absolute inset-y-0 right-0 flex w-4 flex-col border-l border-line bg-card-2 opacity-0 transition-opacity duration-100 group-hover:opacity-100"
+    >
+      <button tabindex="-1" class="flex flex-1 items-center justify-center text-faint hover:bg-white/[0.06] hover:text-fg" @click="bump(1, $event)">
+        <ChevronUp :size="10" :stroke-width="2.75" />
       </button>
-      <button tabindex="-1" class="flex flex-1 items-center px-1 text-faint hover:text-fg" @click="bump(-1, $event)">
-        <ChevronDown :size="11" :stroke-width="2.5" />
+      <button tabindex="-1" class="flex flex-1 items-center justify-center text-faint hover:bg-white/[0.06] hover:text-fg" @click="bump(-1, $event)">
+        <ChevronDown :size="10" :stroke-width="2.75" />
       </button>
     </div>
   </div>

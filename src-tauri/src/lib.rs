@@ -16,10 +16,10 @@ pub mod timing;
 pub mod win;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -62,7 +62,11 @@ struct Core {
     rec_source_ui: AtomicBool,
     hidden_by_us: AtomicBool,
     play_state: Mutex<(&'static str, i64, u64, u64)>, // state, step, it, total
-    last_step_emit: Mutex<Instant>,
+    /// Step/iteration changed since the UI ticker last pushed it. The engine
+    /// thread only sets this flag - it never waits on the UI or a window.
+    ui_dirty: AtomicBool,
+    main_hwnd: AtomicIsize,
+    indicator_shown: AtomicBool,
     capture_waiter: Mutex<Option<Sender<String>>>,
     tray: Mutex<Option<TrayItems>>,
     _tray_icon: Mutex<Option<TrayIcon>>,
@@ -86,11 +90,12 @@ impl Core {
     }
 
     fn toast(&self, kind: &str, text: &str) {
-        let _ = self.app.emit("toast", json!({ "kind": kind, "text": text }));
+        let _ = self.app.emit_to("main", "toast", json!({ "kind": kind, "text": text }));
     }
 
     // ------------------------------------------------------------- window
     fn show_main(&self) {
+        self.set_webview_low_memory(false);
         if let Some(w) = self.main_window() {
             let _ = w.show();
             let _ = w.unminimize();
@@ -108,12 +113,34 @@ impl Core {
                 let _ = w.minimize();
             }
         }
+        self.set_webview_low_memory(true);
     }
 
+    /// Direct Win32 check - cheap and safe to call from any thread (Tauri's
+    /// getters would wait for the UI thread).
     fn main_visible(&self) -> bool {
-        self.main_window()
-            .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
-            .unwrap_or(false)
+        win::window_shown(self.main_hwnd.load(Ordering::Relaxed))
+    }
+
+    /// While hidden (tray / playing), ask WebView2 to give memory back; normal
+    /// again when shown.
+    fn set_webview_low_memory(&self, low: bool) {
+        let Some(w) = self.main_window() else { return };
+        let _ = w.with_webview(move |pw| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
+            use windows_core::Interface;
+            if let Ok(cw) = pw.controller().CoreWebView2() {
+                if let Ok(cw19) = cw.cast::<ICoreWebView2_19>() {
+                    let _ = cw19.SetMemoryUsageTargetLevel(if low {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    });
+                }
+            }
+        });
     }
 
     fn hide_for_run(&self) {
@@ -147,7 +174,7 @@ impl Core {
             "indicator",
             json!({ "kind": kind, "title": title, "detail": detail, "hint": hint }),
         );
-        if !w.is_visible().unwrap_or(false) {
+        if !self.indicator_shown.swap(true, Ordering::SeqCst) {
             if let Ok(Some(m)) = w.primary_monitor() {
                 let scale = m.scale_factor();
                 let (ww, wh) = ((520.0 * scale) as u32, (64.0 * scale) as u32);
@@ -162,8 +189,10 @@ impl Core {
     }
 
     fn hide_indicator(&self) {
-        if let Some(w) = self.app.get_webview_window("indicator") {
-            let _ = w.hide();
+        if self.indicator_shown.swap(false, Ordering::SeqCst) {
+            if let Some(w) = self.app.get_webview_window("indicator") {
+                let _ = w.hide();
+            }
         }
     }
 
@@ -238,20 +267,15 @@ impl Core {
         match ev {
             EngineEvent::State(s) => {
                 self.play_state.lock().unwrap().0 = s;
-                let _ = self.app.emit("engine-state", s);
+                let _ = self.app.emit_to("main", "engine-state", s);
                 self.update_tray();
                 self.refresh_play_indicator();
             }
+            // Hot path (every step of the macro): just record it; the UI
+            // ticker pushes the latest value to the window and the pill.
             EngineEvent::Step(i) => {
                 self.play_state.lock().unwrap().1 = i;
-                // throttle: very fast macros would flood the UI otherwise
-                let mut last = self.last_step_emit.lock().unwrap();
-                if i < 0 || last.elapsed() >= Duration::from_millis(30) {
-                    *last = Instant::now();
-                    drop(last);
-                    let _ = self.app.emit("engine-step", i);
-                    self.refresh_play_indicator();
-                }
+                self.ui_dirty.store(true, Ordering::Release);
             }
             EngineEvent::Iteration(it, total) => {
                 {
@@ -259,18 +283,32 @@ impl Core {
                     p.2 = it;
                     p.3 = total;
                 }
-                let _ = self.app.emit("engine-iter", json!({ "it": it, "total": total }));
-                self.refresh_play_indicator();
+                self.ui_dirty.store(true, Ordering::Release);
             }
             EngineEvent::Finished(reason) => {
+                self.ui_dirty.store(false, Ordering::Release);
                 self.hide_indicator();
-                let _ = self.app.emit("engine-finished", &reason);
+                let _ = self.app.emit_to("main", "engine-finished", &reason);
                 if self.hidden_by_us.swap(false, Ordering::SeqCst) && self.settings().restore_after_play {
                     self.show_main();
                 }
                 self.update_tray();
             }
         }
+    }
+
+    /// Runs on its own thread: pushes step/iteration changes to the UI at most
+    /// ~20 times a second, only while something changed.
+    fn ui_tick(&self) {
+        if !self.ui_dirty.swap(false, Ordering::AcqRel) || !self.engine.is_running() {
+            return;
+        }
+        let (_, step, it, total) = *self.play_state.lock().unwrap();
+        if self.main_visible() {
+            let _ = self.app.emit_to("main", "engine-step", step);
+            let _ = self.app.emit_to("main", "engine-iter", json!({ "it": it, "total": total }));
+        }
+        self.refresh_play_indicator();
     }
 
     fn refresh_play_indicator(&self) {
@@ -322,7 +360,7 @@ impl Core {
                     return;
                 }
                 me.indicator("countdown", &format!("Recording in {i}…"), "Get ready");
-                let _ = me.app.emit("rec-state", json!({ "state": "countdown", "seconds": i, "count": 0 }));
+                let _ = me.app.emit_to("main", "rec-state", json!({ "state": "countdown", "seconds": i, "count": 0 }));
                 std::thread::sleep(Duration::from_secs(1));
             }
             if me.rec_gen.load(Ordering::SeqCst) != gen {
@@ -335,7 +373,7 @@ impl Core {
                 clicks: s.rec_clicks,
                 wheel: s.rec_wheel,
                 keys: s.rec_keys,
-                move_interval_ms: s.rec_move_interval_ms,
+                precision: s.rec_precision,
             });
             *me.rec.lock().unwrap() = RecState::Recording;
             me.update_tray();
@@ -343,7 +381,7 @@ impl Core {
                 let Some((t, n)) = hooks::recording_stats() else { break };
                 let time = format!("{:02}:{:05.2}", (t / 60.0) as u32, t % 60.0);
                 me.indicator("rec", &format!("REC  {time}"), &format!("{n} events"));
-                let _ = me.app.emit("rec-state", json!({ "state": "recording", "seconds": t, "count": n }));
+                let _ = me.app.emit_to("main", "rec-state", json!({ "state": "recording", "seconds": t, "count": n }));
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
@@ -365,9 +403,11 @@ impl Core {
                 }
                 recorder::trim_trailing_click(&mut events, |x, y| rects.iter().any(|r| win::rect_contains(r, x, y)));
             }
-            let _ = self.app.emit(
+            let st = self.settings();
+            let smooth = st.rec_precision == recorder::Precision::Smooth;
+            let _ = self.app.emit_to("main", 
                 "rec-done",
-                json!({ "events": events, "start": [start.0, start.1], "mode": self.settings().rec_default_mode }),
+                json!({ "events": events, "start": [start.0, start.1], "mode": st.rec_default_mode, "smooth": smooth }),
             );
         }
         self.emit_rec_state();
@@ -380,7 +420,7 @@ impl Core {
             RecState::Countdown => "countdown",
             RecState::Recording => "recording",
         };
-        let _ = self.app.emit("rec-state", json!({ "state": s, "seconds": 0, "count": 0 }));
+        let _ = self.app.emit_to("main", "rec-state", json!({ "state": s, "seconds": 0, "count": 0 }));
     }
 
     // ------------------------------------------------------------ hotkeys
@@ -401,7 +441,7 @@ impl Core {
     fn dispatch(&self, msg: HookMsg) {
         match msg {
             HookMsg::Hotkey(a) => {
-                let _ = self.app.emit("hotkey", a);
+                let _ = self.app.emit_to("main", "hotkey", a);
                 match a {
                     Action::Play => self.toggle_play(Source::Hotkey),
                     Action::Pause => self.engine.toggle_pause(),
@@ -413,8 +453,8 @@ impl Core {
                     let _ = tx.send(combo);
                 }
             }
-            HookMsg::KeyMonitor { combo, vk } => {
-                let _ = self.app.emit("key-monitor", json!({ "combo": combo, "vk": vk }));
+            HookMsg::KeyMonitor { combo, vk, via } => {
+                let _ = self.app.emit_to("main", "key-monitor", json!({ "combo": combo, "vk": vk, "via": via }));
             }
         }
     }
@@ -534,6 +574,15 @@ async fn pick(mode: String, hint: String) -> Option<Value> {
     result.map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
 }
 
+/// Eyedropper: pick a pixel on screen and copy its colour to the clipboard.
+#[tauri::command]
+async fn pick_color() -> Option<Value> {
+    let r = pick("point".into(), "Pick a colour - it will be copied to the clipboard".into()).await?;
+    let color = r.get("color").and_then(|c| c.as_str())?.to_uppercase();
+    let copied = win::set_clipboard_text(&color);
+    Some(json!({ "x": r["x"], "y": r["y"], "color": color, "copied": copied }))
+}
+
 #[tauri::command]
 async fn capture_key() -> Option<String> {
     let (tx, rx) = channel();
@@ -553,6 +602,16 @@ fn cancel_capture() {
 #[tauri::command]
 fn set_key_monitor(on: bool) {
     hooks::set_monitor(on);
+}
+
+#[tauri::command]
+fn open_url(url: String) -> bool {
+    win::open_url(&url)
+}
+
+#[tauri::command]
+fn rehook() {
+    hooks::rehook();
 }
 
 #[tauri::command]
@@ -621,12 +680,17 @@ pub fn run() {
                 rec_source_ui: AtomicBool::new(false),
                 hidden_by_us: AtomicBool::new(false),
                 play_state: Mutex::new(("idle", -1, 0, 0)),
-                last_step_emit: Mutex::new(Instant::now()),
+                ui_dirty: AtomicBool::new(false),
+                main_hwnd: AtomicIsize::new(0),
+                indicator_shown: AtomicBool::new(false),
                 capture_waiter: Mutex::new(None),
                 tray: Mutex::new(None),
                 _tray_icon: Mutex::new(None),
             });
             let _ = CORE.set(shared.clone());
+            if let Some(h) = shared.main_window().and_then(|w| w.hwnd().ok()) {
+                shared.main_hwnd.store(h.0 as isize, Ordering::Relaxed);
+            }
 
             // hooks + dispatcher thread (hotkeys work no matter what the UI does)
             let rx = hook_rx.lock().unwrap().take().expect("hook receiver");
@@ -664,7 +728,7 @@ pub fn run() {
                         "record" => c.toggle_record(Source::Tray),
                         "quit" => {
                             c.show_main();
-                            let _ = app.emit("request-quit", ());
+                            let _ = app.emit_to("main", "request-quit", ());
                         }
                         _ => {}
                     }
@@ -688,26 +752,45 @@ pub fn run() {
                 let _ = w.set_always_on_top(settings.always_on_top);
             }
 
-            // live cursor position / colour for the status bar
+            // live cursor position / colour for the status bar (only while
+            // the window is on screen; the colour is the costly part, so it is
+            // read when the cursor moved, or every 0.5 s while it rests)
             let cc = shared.clone();
             std::thread::Builder::new().name("lazyphi-cursor".into()).spawn(move || {
                 let mut last = (i32::MIN, i32::MIN, (0u8, 0u8, 0u8));
+                let mut scale = 1.0;
+                let mut idle_ticks = 0u32;
                 loop {
                     std::thread::sleep(Duration::from_millis(100));
                     if !cc.main_visible() {
                         continue;
                     }
                     let (x, y) = win::cursor_pos();
+                    let moved = (x, y) != (last.0, last.1);
+                    idle_ticks = if moved { 0 } else { idle_ticks + 1 };
+                    if !moved && idle_ticks % 5 != 0 {
+                        continue;
+                    }
                     let col = win::pixel_color(x, y);
                     if (x, y, col) != last {
+                        if moved {
+                            scale = win::scale_at(x, y);
+                        }
                         last = (x, y, col);
                         let _ = cc.app.emit_to(
                             "main",
                             "cursor",
-                            json!({ "x": x, "y": y, "color": win::hex(col), "scale": win::scale_at(x, y) }),
+                            json!({ "x": x, "y": y, "color": win::hex(col), "scale": scale }),
                         );
                     }
                 }
+            })?;
+
+            // step / iteration updates for the window and the status pill
+            let tc = shared.clone();
+            std::thread::Builder::new().name("lazyphi-ui".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(50));
+                tc.ui_tick();
             })?;
             Ok(())
         })
@@ -735,6 +818,9 @@ pub fn run() {
             capture_key,
             cancel_capture,
             set_key_monitor,
+            pick_color,
+            rehook,
+            open_url,
             move_cursor,
             read_file,
             write_file,

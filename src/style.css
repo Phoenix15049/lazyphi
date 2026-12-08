@@ -227,3 +227,18 @@
 .anim-rec {
   animation: rec-blink 1s ease-in-out infinite;
 }
+
+/* first-start tour overlay */
+.ob-enter-active {
+  transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1), transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ob-leave-active {
+  transition: opacity 0.35s ease, transform 0.35s ease;
+}
+.ob-enter-from {
+  opacity: 0;
+}
+.ob-leave-to {
+  opacity: 0;
+  transform: scale(1.03);
+}

@@ -28,7 +28,7 @@ fn keyboard_hook_sees_keys() {
     foreign_key(0x10, false);
     let msg = rx.recv_timeout(Duration::from_secs(2)).expect("hook did not report the key");
     match msg {
-        HookMsg::KeyMonitor { combo, vk } => {
+        HookMsg::KeyMonitor { combo, vk, .. } => {
             assert_eq!(combo.as_str(), "shift");
             assert!(vk == 0x10 || vk == 0xA0);
         }

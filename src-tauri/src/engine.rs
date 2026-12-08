@@ -575,6 +575,10 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
                 }
             }
         }
+        // Smooth recordings keep only the corners of the path: glide between
+        // them so the cursor moves continuously at the recorded speed.
+        let smooth = absolute && gb(a, "smooth", false);
+        let mut prev: Option<(f64, i32, i32)> = None;
         let t0 = self.clock.now();
         let n = |e: &Value, i: usize| e.get(i).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         for e in events {
@@ -583,6 +587,28 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
                 continue;
             }
             let t = e.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if smooth && k == "m" {
+                let (x, y) = (n(e, 2), n(e, 3));
+                if let Some((tp, px, py)) = prev {
+                    let dt = t - tp;
+                    let (dx, dy) = ((x - px) as f64, (y - py) as f64);
+                    let dist = dx.hypot(dy);
+                    if dt > 0.006 && dist >= 2.0 {
+                        // one sub-step per ~4 ms, never more than one per pixel
+                        let steps = ((dt / 0.004).ceil()).min(dist.ceil()).max(2.0) as usize;
+                        for s in 1..steps {
+                            let f = s as f64 / steps as f64;
+                            self.clock.wait_until(t0 + (tp + dt * f) / speed)?;
+                            self.move_abs(px + (dx * f).round() as i32, py + (dy * f).round() as i32);
+                        }
+                    }
+                }
+                prev = Some((t, x, y));
+            } else if smooth && matches!(k, "d" | "u") {
+                prev = Some((t, n(e, 3), n(e, 4)));
+            } else if smooth && k == "w" {
+                prev = Some((t, n(e, 4), n(e, 5)));
+            }
             self.clock.wait_until(t0 + t / speed)?;
             match k {
                 "m" => self.move_abs(n(e, 2), n(e, 3)),

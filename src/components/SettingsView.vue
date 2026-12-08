@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { AlertTriangle, ArrowLeft, Check, Keyboard, Radar } from "lucide-vue-next";
+import { AlertTriangle, ArrowLeft, Check, Github, Globe, GraduationCap, Keyboard, Radar } from "lucide-vue-next";
 import { api, type Settings } from "../lib/api";
 import { comboLabels } from "../lib/keys";
 import { saveSettings, store, toast } from "../lib/store";
@@ -45,26 +45,90 @@ async function change(key: (typeof hotkeys)[number]["key"]) {
 const status = (action: string) => store.hotkeys.find((h) => h.action === action);
 
 // --------------------------------------------------------- key tester
+// One "press" collects every report that arrives within PRESS_MS: from the
+// global keyboard hook, from the RegisterHotKey fallback and from this
+// window's own keydown. If the window saw a key the hook missed, the hook is
+// re-installed and the user is told.
+const PRESS_MS = 350;
+type Press = { at: number; combo: string; vk: number; hook: boolean; hotkey: boolean; win: boolean };
 const testing = ref(false);
-const lastKey = ref<{ combo: string; vk: number; at: number } | null>(null);
+const lastKey = ref<Press | null>(null);
+const hookMissed = ref(false);
 let unlisten: UnlistenFn | null = null;
+let checkTimer = 0;
+
+function press(patch: Partial<Press>) {
+  const now = Date.now();
+  const cur = lastKey.value;
+  if (cur && now - cur.at < PRESS_MS) {
+    // hook reports carry the full combo; keep the most complete one
+    lastKey.value = { ...cur, ...patch, combo: patch.combo && (patch.hook || !cur.hook) ? patch.combo : cur.combo, vk: patch.hook ? patch.vk! : cur.vk };
+  } else {
+    lastKey.value = { at: now, combo: "", vk: 0, hook: false, hotkey: false, win: false, ...patch };
+    clearTimeout(checkTimer);
+    checkTimer = window.setTimeout(() => {
+      const p = lastKey.value;
+      if (p && p.win && !p.hook) {
+        hookMissed.value = true;
+        api.rehook();
+      }
+    }, PRESS_MS);
+  }
+  if (patch.hook) hookMissed.value = false;
+}
+
+function domCombo(e: KeyboardEvent) {
+  const parts: string[] = [];
+  if (e.ctrlKey && e.key !== "Control") parts.push("ctrl");
+  if (e.altKey && e.key !== "Alt") parts.push("alt");
+  if (e.shiftKey && e.key !== "Shift") parts.push("shift");
+  if (e.metaKey && e.key !== "Meta") parts.push("win");
+  const k = e.key === " " ? "space" : e.key === "Control" ? "ctrl" : e.key === "Meta" ? "win" : e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
+  parts.push(k);
+  return parts.join("+");
+}
+
+function onTesterKey(e: KeyboardEvent) {
+  if (e.key === "Escape") return; // still closes Settings
+  // keep test presses away from the app's own shortcuts (Ctrl+S, Space, ...)
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat) return;
+  press({ win: true, combo: domCombo(e) });
+}
 
 async function toggleTester() {
   testing.value = !testing.value;
-  await api.setKeyMonitor(testing.value);
   if (testing.value) {
-    unlisten = await listen<{ combo: string; vk: number }>("key-monitor", (e) => (lastKey.value = { ...e.payload, at: Date.now() }));
+    lastKey.value = null;
+    hookMissed.value = false;
+    unlisten = await listen<{ combo: string; vk: number; via: string }>("key-monitor", (e) =>
+      e.payload.via === "hook" ? press({ hook: true, combo: e.payload.combo, vk: e.payload.vk }) : press({ hotkey: true, combo: e.payload.combo }),
+    );
+    window.addEventListener("keydown", onTesterKey, true);
+    await api.setKeyMonitor(true);
   } else {
+    await api.setKeyMonitor(false);
+    window.removeEventListener("keydown", onTesterKey, true);
     unlisten?.();
+    unlisten = null;
     lastKey.value = null;
   }
 }
 
 onBeforeUnmount(() => {
   if (testing.value) api.setKeyMonitor(false);
+  window.removeEventListener("keydown", onTesterKey, true);
+  clearTimeout(checkTimer);
   unlisten?.();
   if (capturing.value) api.cancelCapture();
 });
+
+const precisionHint: Record<string, string> = {
+  high: "Every movement the mouse reports (up to 1000/s). Most exact, largest recordings.",
+  balanced: "Up to 250 samples/s. Looks identical in practice, far smaller.",
+  smooth: "Keeps only the shape of the path and glides between points. Ideal for long recordings.",
+};
 
 const recWhat: { k: keyof Settings; label: string }[] = [
   { k: "rec_clicks", label: "Clicks" },
@@ -127,13 +191,33 @@ const recWhat: { k: keyof Settings; label: string }[] = [
                   class="kbd !h-8 !min-w-8 !px-2 !text-[13px] !text-fg"
                   style="animation: hotkey-flash 0.6s ease-out"
                 >{{ l }}</span>
-                <span class="ml-2 font-mono text-[10.5px] text-faint">vk 0x{{ lastKey.vk.toString(16) }}</span>
+                <span v-if="lastKey.vk" class="ml-2 font-mono text-[10.5px] text-faint">vk 0x{{ lastKey.vk.toString(16) }}</span>
               </template>
               <span v-else class="text-[12px] text-muted">Press any key…</span>
             </div>
+            <div v-if="lastKey" class="mt-2 flex flex-wrap gap-1.5">
+              <span
+                v-for="p in [
+                  { on: lastKey.hook, label: 'Global hook', tip: 'Works in any app, minimized or in the tray' },
+                  { on: lastKey.hotkey, label: 'Hotkey backup', tip: 'Second path for F6/F7/F9 - also works over games run as administrator' },
+                  { on: lastKey.win, label: 'This window', tip: 'Seen because LazyPhi has focus' },
+                ]"
+                :key="p.label"
+                class="flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium"
+                :class="p.on ? 'border-ok/30 bg-ok/10 text-ok' : 'border-line text-faint'"
+                :title="p.tip"
+              >
+                <Check v-if="p.on" :size="11" :stroke-width="3" /><span v-else class="size-1.5 rounded-full bg-current opacity-50" />{{ p.label }}
+              </span>
+            </div>
+            <div v-if="hookMissed" class="mt-2 flex items-start gap-1.5 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2 text-[11px] leading-snug text-warn">
+              <AlertTriangle :size="13" class="mt-px shrink-0" />
+              The global hook missed that key, so it was reconnected. Press it again. If this keeps happening,
+              another program (often anti-cheat or a macro tool) may be blocking keyboard hooks.
+            </div>
             <p class="mt-2 text-[11px] leading-relaxed text-faint">
-              If pressing F6 shows something else (e.g. a volume or brightness key), your keyboard needs
-              <span class="kbd">Fn</span> for F-keys - or pick another hotkey above.
+              Hotkeys are only shown here, not run. If pressing F6 shows something else (e.g. a volume or brightness
+              key), your keyboard needs <span class="kbd">Fn</span> for F-keys - or pick another hotkey above.
             </p>
           </div>
         </Transition>
@@ -206,15 +290,50 @@ const recWhat: { k: keyof Settings; label: string }[] = [
           <div class="flex-1"><div class="text-[12.5px] font-medium">Countdown</div></div>
           <NumberField class="w-24" :model-value="s.countdown_s" :max="30" suffix="s" @update:model-value="set('countdown_s', $event)" />
         </div>
-        <div class="flex items-center gap-3 px-3 py-2.5">
-          <div class="flex-1"><div class="text-[12.5px] font-medium">Cursor sampling</div><div class="text-[11px] text-faint">0 = every event (max precision)</div></div>
-          <NumberField class="w-24" :model-value="s.rec_move_interval_ms" :max="1000" suffix="ms" @update:model-value="set('rec_move_interval_ms', $event)" />
+        <div class="px-3 py-2.5">
+          <div class="mb-2 text-[12.5px] font-medium">Motion precision</div>
+          <Segmented
+            :model-value="s.rec_precision"
+            :options="[['high', 'High'], ['balanced', 'Balanced'], ['smooth', 'Smooth']]"
+            @update:model-value="set('rec_precision', $event as Settings['rec_precision'])"
+          />
+          <div class="mt-1.5 text-[11px] leading-snug text-faint">{{ precisionHint[s.rec_precision] }}</div>
         </div>
       </div>
 
-      <div class="flex items-center justify-center gap-2 pb-2 text-[11px] text-faint">
-        <Keyboard :size="12" />LazyPhi 2.0 · physical-pixel precision · {{ Math.round(store.cursor.scale * 100) }}% display
+      <!-- help -->
+      <div class="section-title mb-2">Help</div>
+      <div class="card mb-6">
+        <button class="flex w-full items-center gap-3 px-3 py-2.5 text-left" @click="store.onboarding = true">
+          <div class="grid size-8 place-items-center rounded-lg bg-accent-soft text-accent"><GraduationCap :size="16" /></div>
+          <div class="min-w-0 flex-1">
+            <div class="text-[12.5px] font-medium">Quick tour</div>
+            <div class="text-[11px] text-faint">The one-minute introduction from the first start</div>
+          </div>
+        </button>
+      </div>
+
+      <!-- about -->
+      <div class="flex flex-col items-center gap-1.5 pb-3">
+        <div class="flex items-center gap-1.5 text-[10.5px] text-faint">
+          <Keyboard :size="11" />LazyPhi 2.0 · {{ Math.round(store.cursor.scale * 100) }}% display
+        </div>
+        <div class="flex items-center gap-1 text-[10.5px] text-faint">
+          <button class="about-link" title="github.com/Phoenix15049" @click="api.openUrl('https://github.com/Phoenix15049')">
+            <Github :size="11" />Phoenix15049
+          </button>
+          <span class="opacity-40">·</span>
+          <button class="about-link" title="inosila.com" @click="api.openUrl('https://inosila.com')">
+            <Globe :size="11" />inosila.com
+          </button>
+        </div>
       </div>
     </div>
   </div>
 </template>
+<style scoped>
+@reference "../style.css";
+.about-link {
+  @apply flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-white/[0.05] hover:text-fg;
+}
+</style>

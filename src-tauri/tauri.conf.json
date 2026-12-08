@@ -15,17 +15,21 @@
       {
         "label": "main",
         "title": "LazyPhi",
-        "width": 420,
-        "height": 700,
-        "minWidth": 380,
-        "minHeight": 560,
+        "width": 418,
+        "height": 716,
+        "minWidth": 418,
+        "minHeight": 716,
+        "maxWidth": 418,
+        "maxHeight": 716,
+        "maximizable": false,
         "decorations": false,
         "transparent": false,
         "shadow": true,
-        "resizable": true,
+        "resizable": false,
         "center": true,
         "backgroundColor": "#0b0d12",
-        "visible": false
+        "visible": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-first-run --no-default-browser-check --process-per-site --renderer-process-limit=1"
       },
       {
         "label": "indicator",
@@ -40,14 +44,24 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "focus": false,
-        "visible": false
+        "visible": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-first-run --no-default-browser-check --process-per-site --renderer-process-limit=1"
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"]
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
   }
 }

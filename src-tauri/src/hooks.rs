@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,7 +47,9 @@ pub enum Action {
 pub enum HookMsg {
     Hotkey(Action),
     Captured(String),
-    KeyMonitor { combo: String, vk: u16 },
+    /// Key tester report. `via`: "hook" (low-level keyboard hook) or
+    /// "hotkey" (the RegisterHotKey fallback).
+    KeyMonitor { combo: String, vk: u16, via: &'static str },
 }
 
 #[derive(Clone)]
@@ -78,6 +80,12 @@ struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 static TID: AtomicU32 = AtomicU32::new(0);
+static KB_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Re-install the keyboard hook this often. Windows silently removes a
+/// low-level hook if it is ever slow to answer (e.g. the PC was under heavy
+/// load); re-installing makes the hook self-healing and keeps it first in the
+/// chain, so other programs' hooks cannot swallow our hotkeys.
+const REHOOK_MS: u32 = 5_000;
 
 const WM_CALL: u32 = WM_APP + 1;
 
@@ -195,9 +203,35 @@ pub fn cancel_capture() {
 }
 
 /// While on, every key press is reported as `HookMsg::KeyMonitor` (hotkey
-/// tester in Settings - shows what LazyPhi actually receives).
+/// tester in Settings - shows what LazyPhi actually receives). Hotkeys are
+/// reported instead of triggered, so F6 can be tested without starting
+/// playback.
 pub fn set_monitor(on: bool) {
     shared().monitor.store(on, Ordering::SeqCst);
+    if on {
+        rehook();
+    }
+}
+
+/// Re-install the keyboard hook now (e.g. the key tester saw a key in our
+/// window that the hook missed).
+pub fn rehook() {
+    on_hook_thread(install_kb_hook);
+}
+
+/// Install a fresh keyboard hook, then remove the old one (no gap).
+fn install_kb_hook() {
+    unsafe {
+        let hmod = GetModuleHandleW(null());
+        let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hmod, 0);
+        if new.is_null() {
+            return; // keep the old one
+        }
+        let old = KB_HOOK.swap(new as usize, Ordering::SeqCst);
+        if old != 0 {
+            UnhookWindowsHookEx(old as _);
+        }
+    }
 }
 
 pub fn start_recording(opts: RecordOptions) {
@@ -209,10 +243,9 @@ pub fn start_recording(opts: RecordOptions) {
 /// Stop recording and return (events, start position).
 pub fn stop_recording() -> Option<(Vec<serde_json::Value>, (i32, i32))> {
     on_hook_thread(|| mouse_capture(false, false));
-    let sink = shared().recorder.lock().unwrap().take()?;
-    let mut events = sink.events;
-    events.sort_by(|a, b| a[1].as_f64().partial_cmp(&b[1].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-    Some((events, sink.start_pos))
+    let mut sink = shared().recorder.lock().unwrap().take()?;
+    sink.finish();
+    Some((sink.events, sink.start_pos))
 }
 
 pub fn recording_stats() -> Option<(f64, usize)> {
@@ -232,7 +265,8 @@ fn thread_main(ready: Sender<()>) {
         // make sure the thread has a message queue before anyone posts to it
         PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         let hmod = GetModuleHandleW(null());
-        let _hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hmod, 0);
+        install_kb_hook();
+        SetTimer(null_mut(), 0, REHOOK_MS, None);
         create_raw_window(hmod);
         let _ = ready.send(());
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -244,10 +278,20 @@ fn thread_main(ready: Sender<()>) {
                     }
                     continue;
                 }
+                if msg.message == WM_TIMER {
+                    install_kb_hook();
+                    continue;
+                }
                 if msg.message == WM_HOTKEY {
-                    let action = shared().reg_ids.lock().unwrap().get(&(msg.wParam as i32)).copied();
+                    let s = shared();
+                    let action = s.reg_ids.lock().unwrap().get(&(msg.wParam as i32)).copied();
                     if let Some(a) = action {
-                        fire(a);
+                        if s.monitor.load(Ordering::Relaxed) {
+                            let vk = ((msg.lParam as usize >> 16) & 0xFFFF) as u16;
+                            let _ = s.tx.send(HookMsg::KeyMonitor { combo: keys::combo_from_vks(&[vk]), vk, via: "hotkey" });
+                        } else {
+                            fire(a);
+                        }
                     }
                     continue;
                 }
@@ -401,11 +445,11 @@ fn handle_key(at: Instant, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
             .filter(|m| win::key_down_now(*m as i32) && *m != keys::normalize_vk(vk))
             .collect();
         held.push(keys::normalize_vk(vk));
-        let _ = s.tx.send(HookMsg::KeyMonitor { combo: keys::combo_from_vks(&held), vk });
+        let _ = s.tx.send(HookMsg::KeyMonitor { combo: keys::combo_from_vks(&held), vk, via: "hook" });
     }
 
-    // 4. global hotkeys
-    if down {
+    // 4. global hotkeys (only reported, not triggered, while testing keys)
+    if down && !s.monitor.load(Ordering::Relaxed) {
         let hit = s.bindings.lock().unwrap().iter().find(|b| b.vk == vk && mods_match(b.mods)).map(|b| b.action);
         if let Some(action) = hit {
             if s.held_hotkeys.lock().unwrap().insert(vk) {
