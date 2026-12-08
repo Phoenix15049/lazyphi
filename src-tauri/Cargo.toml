@@ -2,6 +2,7 @@
 name = "lazyphi"
 version = "2.0.0"
 description = "Mouse & keyboard automation for Windows"
+license = "MIT"
 edition = "2021"
 
 [lib]

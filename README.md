@@ -13,6 +13,7 @@ Click sequences, held buttons, key combos, loops and pixel-perfect recordings fo
 [![Build](https://img.shields.io/github/actions/workflow/status/Phoenix15049/lazyphi/release.yml?style=flat-square&label=build)](https://github.com/Phoenix15049/lazyphi/actions/workflows/release.yml)
 ![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%7C%2011-2fd27f?style=flat-square&logo=windows11&logoColor=white)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-ffb547?style=flat-square&logo=tauri&logoColor=white)
+[![MIT license](https://img.shields.io/badge/license-MIT-9aa3bd?style=flat-square)](LICENSE)
 
 [**⬇ Download for Windows**](https://github.com/Phoenix15049/lazyphi/releases/latest) · [Quick start](#-quick-start) · [Features](#-features) · [Build from source](#-build-from-source)
 
@@ -162,6 +163,10 @@ git push origin v2.0.0
 ```
 
 The release gets the portable `LazyPhi.exe` and the `…-setup.exe` installer.
+
+## 📄 License
+
+[MIT](LICENSE): free to use, modify and share, including commercially. Keep the copyright notice.
 
 ---
 
