@@ -2,7 +2,7 @@
 // README screenshots and quick UI work. Loaded only by `vite` (dev) when the
 // URL has ?mock=<scenario>; never part of a production build.
 //
-//   ?mock=main | playing | editor | settings | add | recording | tour&slide=1
+//   ?mock=main | update | playing | editor | settings | add | recording | tour&slide=1
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type { Settings } from "../lib/api";
 
@@ -24,7 +24,11 @@ const SETTINGS: Settings = {
   rec_wheel: true,
   rec_keys: true,
   rec_precision: "balanced",
-  rec_default_mode: "absolute",
+  rec_default_mode: "auto",
+  game_input: true,
+  play_delay_s: 0,
+  run_as_admin: false,
+  check_updates: true,
   always_on_top: false,
   onboarded: true,
   recent_files: [],
@@ -43,6 +47,10 @@ export function installMock(scenario: string) {
         case "set_settings":
         case "hotkey_status":
           return HOTKEYS;
+        case "app_info":
+          return { version: "2.1.0", admin: false, file: null };
+        case "check_update":
+          return scenario === "update" ? "2.2.0" : null;
         case "status":
           return { state: "idle", recording: "idle" };
         default:

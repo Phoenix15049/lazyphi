@@ -3,8 +3,9 @@ import { onBeforeUnmount, ref } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AlertTriangle, ArrowLeft, Check, Github, Globe, GraduationCap, Keyboard, Radar } from "lucide-vue-next";
 import { api, type Settings } from "../lib/api";
-import { comboLabels } from "../lib/keys";
-import { saveSettings, store, toast } from "../lib/store";
+import { captureCombo, captured } from "../lib/capture";
+import { comboLabels, hotkeyError } from "../lib/keys";
+import { checkForUpdate, restartAsAdmin, saveSettings, store, toast } from "../lib/store";
 import NumberField from "./ui/NumberField.vue";
 import Segmented from "./ui/Segmented.vue";
 import Switch from "./ui/Switch.vue";
@@ -31,10 +32,12 @@ async function change(key: (typeof hotkeys)[number]["key"]) {
   }
   capturing.value = key;
   try {
-    const combo = await api.captureKey();
+    const combo = await captureCombo();
     if (combo && capturing.value === key) {
       const clash = hotkeys.find((h) => h.key !== key && s[h.key] === combo);
-      if (clash) toast("error", `${combo.toUpperCase()} is already used for ${clash.label}`);
+      const bad = hotkeyError(combo);
+      if (bad) toast("error", bad);
+      else if (clash) toast("error", `${combo.toUpperCase()} is already used for ${clash.label}`);
       else set(key, combo);
     }
   } finally {
@@ -130,6 +133,13 @@ const precisionHint: Record<string, string> = {
   smooth: "Keeps only the shape of the path and glides between points. Ideal for long recordings.",
 };
 
+const modeHint: Record<string, string> = {
+  auto: "Raw if the mouse was steering a 3D game camera, positions otherwise.",
+  absolute: "The cursor visits the same screen positions. For desktop and apps.",
+  relative: "The mouse moves by the same amounts. For 3D game cameras.",
+  none: "No mouse movement, only clicks and keys.",
+};
+
 const recWhat: { k: keyof Settings; label: string }[] = [
   { k: "rec_clicks", label: "Clicks" },
   { k: "rec_keys", label: "Keyboard" },
@@ -157,7 +167,7 @@ const recWhat: { k: keyof Settings; label: string }[] = [
           </div>
           <div class="flex items-center gap-1">
             <template v-if="capturing === h.key">
-              <span class="flex items-center gap-1.5 text-[11.5px] text-accent"><span class="size-1.5 animate-pulse rounded-full bg-accent" />Press keys…</span>
+              <span class="flex items-center gap-1.5 text-[11.5px] text-accent"><span class="size-1.5 animate-pulse rounded-full bg-accent" />{{ captured ? comboLabels(captured).join(" + ") : "Press keys…" }}</span>
             </template>
             <template v-else>
               <span v-for="(l, i) in comboLabels(s[h.key])" :key="i" class="kbd !h-6 !min-w-6 !text-[11px] !text-fg">{{ l }}</span>
@@ -170,6 +180,10 @@ const recWhat: { k: keyof Settings; label: string }[] = [
           </button>
         </div>
       </div>
+      <p class="mb-2 px-1 text-[11px] leading-relaxed text-faint">
+        Does a game already use one of these? Pick any other key or combination (e.g. Pause, Scroll Lock, Ctrl+Alt+P).
+        While LazyPhi runs, its hotkeys are not passed on to other programs.
+      </p>
 
       <!-- key tester -->
       <div class="card mb-5 overflow-hidden">
@@ -221,6 +235,31 @@ const recWhat: { k: keyof Settings; label: string }[] = [
             </p>
           </div>
         </Transition>
+      </div>
+
+      <!-- games -->
+      <div class="section-title mb-2">Games</div>
+      <div class="card mb-5 divide-y divide-line">
+        <label class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1"><div class="text-[12.5px] font-medium">Game-friendly input</div><div class="text-[11px] text-faint">Presses last at least 60 ms, so games never miss one. Turn off for the fastest possible clicking.</div></div>
+          <Switch :model-value="s.game_input" @update:model-value="set('game_input', $event)" />
+        </label>
+        <div class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1"><div class="text-[12.5px] font-medium">Delay after clicking Play</div><div class="text-[11px] text-faint">Time to switch to the game. Hotkeys start at once.</div></div>
+          <NumberField class="w-24" :model-value="s.play_delay_s" :max="60" suffix="s" @update:model-value="set('play_delay_s', $event)" />
+        </div>
+        <div class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1">
+            <div class="text-[12.5px] font-medium">Administrator rights</div>
+            <div class="text-[11px] text-faint">Needed only for games that run as administrator themselves</div>
+          </div>
+          <span v-if="store.admin" class="flex items-center gap-1 text-[11.5px] text-ok"><Check :size="13" />Active</span>
+          <button v-else class="btn h-7 !px-2.5 text-[12px]" @click="restartAsAdmin()">Restart as admin</button>
+        </div>
+        <label class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1"><div class="text-[12.5px] font-medium">Always start as administrator</div><div class="text-[11px] text-faint">Windows asks for permission at every start</div></div>
+          <Switch :model-value="s.run_as_admin" @update:model-value="set('run_as_admin', $event)" />
+        </label>
       </div>
 
       <!-- window -->
@@ -280,7 +319,8 @@ const recWhat: { k: keyof Settings; label: string }[] = [
         </div>
         <div class="px-3 py-2.5">
           <div class="mb-2 text-[12.5px] font-medium">New recordings replay as</div>
-          <Segmented :model-value="s.rec_default_mode" :options="[['absolute', 'Positions'], ['relative', 'Raw (games)'], ['none', 'Clicks only']]" @update:model-value="set('rec_default_mode', $event)" />
+          <Segmented :model-value="s.rec_default_mode" :options="[['auto', 'Auto'], ['absolute', 'Positions'], ['relative', 'Raw'], ['none', 'Clicks only']]" @update:model-value="set('rec_default_mode', $event)" />
+          <div class="mt-1.5 text-[11px] leading-snug text-faint">{{ modeHint[s.rec_default_mode] }}</div>
         </div>
         <label class="flex items-center gap-3 px-3 py-2.5">
           <div class="flex-1"><div class="text-[12.5px] font-medium">Minimize while recording</div></div>
@@ -301,6 +341,21 @@ const recWhat: { k: keyof Settings; label: string }[] = [
         </div>
       </div>
 
+      <!-- updates -->
+      <div class="section-title mb-2">Updates</div>
+      <div class="card mb-5 divide-y divide-line">
+        <div class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1"><div class="text-[12.5px] font-medium">LazyPhi {{ store.version }}</div><div class="text-[11px] text-faint">Updates come from GitHub and keep your settings</div></div>
+          <button class="btn h-7 !px-2.5 text-[12px]" :disabled="store.update.state === 'checking' || store.update.state === 'loading'" @click="checkForUpdate(true)">
+            {{ store.update.state === "checking" ? "Checking…" : "Check now" }}
+          </button>
+        </div>
+        <label class="flex items-center gap-3 px-3 py-2.5">
+          <div class="flex-1"><div class="text-[12.5px] font-medium">Check at start</div></div>
+          <Switch :model-value="s.check_updates" @update:model-value="set('check_updates', $event)" />
+        </label>
+      </div>
+
       <!-- help -->
       <div class="section-title mb-2">Help</div>
       <div class="card mb-6">
@@ -316,7 +371,7 @@ const recWhat: { k: keyof Settings; label: string }[] = [
       <!-- about -->
       <div class="flex flex-col items-center gap-1.5 pb-3">
         <div class="flex items-center gap-1.5 text-[10.5px] text-faint">
-          <Keyboard :size="11" />LazyPhi 2.0 · {{ Math.round(store.cursor.scale * 100) }}% display
+          <Keyboard :size="11" />LazyPhi {{ store.version }} · {{ Math.round(store.cursor.scale * 100) }}% display
         </div>
         <div class="flex items-center gap-1 text-[10.5px] text-faint">
           <button class="about-link" title="github.com/Phoenix15049" @click="api.openUrl('https://github.com/Phoenix15049')">

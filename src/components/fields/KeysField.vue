@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { Keyboard } from "lucide-vue-next";
 import { api } from "../../lib/api";
+import { captureCombo, captured } from "../../lib/capture";
 import { comboError, comboLabels } from "../../lib/keys";
 
 const props = defineProps<{ modelValue: string; placeholder?: string }>();
@@ -26,7 +27,7 @@ async function record() {
   }
   capturing.value = true;
   try {
-    const combo = await api.captureKey();
+    const combo = await captureCombo();
     if (combo && capturing.value) {
       text.value = combo;
       emit("update:modelValue", combo);
@@ -56,7 +57,10 @@ onBeforeUnmount(() => {
       >
         <div v-if="capturing" class="flex items-center gap-2 px-2.5 text-[12px] text-accent">
           <span class="size-1.5 animate-pulse rounded-full bg-accent" />
-          Press a key or combination…
+          <template v-if="captured">
+            <span v-for="(l, i) in comboLabels(captured)" :key="i" class="kbd !h-5 !text-fg">{{ l }}</span>
+          </template>
+          <template v-else>Hold the keys together, then release…</template>
         </div>
         <template v-else>
           <input

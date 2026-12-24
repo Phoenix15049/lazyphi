@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::keys::{spec_from_vk, KeySpec, VK_ONLY};
+use crate::keys::{normalize_vk, spec_from_vk, KeySpec, VK_ONLY};
 use crate::win::{virtual_screen, INJECT_MARKER};
 
 pub const WHEEL_DELTA: i32 = 120;
@@ -45,6 +46,14 @@ fn button_flags(button: &str) -> (u32, u32, i32) {
         "x2" => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
     }
+}
+
+/// The key LazyPhi pressed last (to tell it apart from a hotkey press).
+static LAST_KEY: Mutex<Option<(u16, Instant)>> = Mutex::new(None);
+
+/// Did LazyPhi itself press this key a moment ago?
+pub fn just_injected(vk: u16) -> bool {
+    LAST_KEY.lock().unwrap().is_some_and(|(v, t)| v == normalize_vk(vk) && t.elapsed().as_millis() < 100)
 }
 
 #[derive(Default)]
@@ -101,6 +110,9 @@ impl InputSim {
     }
 
     pub fn key(&self, spec: KeySpec, down: bool) {
+        if down {
+            *LAST_KEY.lock().unwrap() = Some((normalize_vk(spec.vk), Instant::now()));
+        }
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
         if spec.extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -123,6 +135,7 @@ impl InputSim {
     /// Replay a recorded key exactly as it was captured.
     pub fn key_raw(&self, vk: u16, scan: u16, ext: bool, down: bool) {
         let scan = if VK_ONLY.contains(&vk) { 0 } else { scan };
+        let ext = ext && scan != 0x36; // right Shift, see RecordSink::on_key
         self.key(KeySpec { vk, scan, extended: ext }, down);
     }
 

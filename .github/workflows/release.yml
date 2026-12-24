@@ -54,6 +54,11 @@ jobs:
           Set-Content $f $json -NoNewline
           Write-Host "Building version $v"
 
+      - name: Test
+        run: |
+          npm run build
+          cargo test --lib --manifest-path src-tauri/Cargo.toml
+
       - name: Build (portable exe + installer)
         run: npx tauri build
 
@@ -63,6 +68,13 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item src-tauri/target/release/lazyphi.exe out/LazyPhi.exe
           Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe out/
+          # read by the in-app updater (src-tauri/src/updater.rs)
+          @{
+            version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+            sha256  = (Get-FileHash out/LazyPhi.exe -Algorithm SHA256).Hash.ToLower()
+            size    = (Get-Item out/LazyPhi.exe).Length
+          } | ConvertTo-Json | Set-Content out/latest.json -Encoding utf8NoBOM
+          Get-Content out/latest.json
           Get-ChildItem out | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4

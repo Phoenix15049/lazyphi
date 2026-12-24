@@ -108,6 +108,42 @@ impl RecordSink {
         self.last_m_idx = None;
     }
 
+    /// Every recorded press gets exactly one release: keys still held at the end
+    /// are released there (a held modifier belonged to the stop hotkey and is
+    /// dropped), and releases of keys pressed before the start are removed.
+    fn balance_keys(&mut self) {
+        let end = self.events.last().and_then(|e| e[1].as_f64()).unwrap_or(0.0);
+        let mut held: Vec<(Value, usize)> = Vec::new(); // key id, index of first press
+        let mut drop = vec![false; self.events.len()];
+        let id = |e: &Value| json!([e[3], e[4]]);
+        for (i, e) in self.events.iter().enumerate() {
+            match e[0].as_str() {
+                Some("kd") if !held.iter().any(|(k, _)| *k == id(e)) => held.push((id(e), i)),
+                Some("ku") => match held.iter().position(|(k, _)| *k == id(e)) {
+                    Some(p) => {
+                        held.remove(p);
+                    }
+                    None => drop[i] = true,
+                },
+                _ => {}
+            }
+        }
+        let mut releases = Vec::new();
+        for (k, first) in held.into_iter().rev() {
+            let e = self.events[first].clone();
+            if crate::keys::is_modifier(e[2].as_u64().unwrap_or(0) as u16) {
+                for (d, x) in drop.iter_mut().zip(&self.events).skip(first) {
+                    *d |= x[0] == "kd" && id(x) == k;
+                }
+            } else {
+                releases.push(json!(["ku", end, e[2], e[3], e[4]]));
+            }
+        }
+        let mut it = drop.into_iter();
+        self.events.retain(|_| !it.next().unwrap_or(false));
+        self.events.extend(releases);
+    }
+
     /// Call when recording stops: flushes and, for `smooth`, simplifies.
     pub fn finish(&mut self) {
         self.flush();
@@ -115,13 +151,18 @@ impl RecordSink {
         self.events.sort_by(|a, b| {
             a[1].as_f64().partial_cmp(&b[1].as_f64()).unwrap_or(std::cmp::Ordering::Equal)
         });
+        self.balance_keys();
         if self.opts.precision == Precision::Smooth {
             simplify_moves(&mut self.events, 1.5);
         }
     }
 
     pub fn on_key(&mut self, at: Instant, vk: u16, scan: u16, ext: bool, down: bool) {
-        if self.opts.keys {
+        // scan 0x21D is the fake Ctrl Windows adds to AltGr, not a real key
+        if self.opts.keys && scan & 0x200 == 0 {
+            // right Shift is reported as "extended", but it is not: E0 36
+            // would replay as a different key
+            let ext = ext && scan != 0x36;
             self.flush();
             let t = self.t(at);
             self.events.push(json!([if down { "kd" } else { "ku" }, t, vk, scan, ext as u8]));
@@ -288,6 +329,25 @@ fn rdp(p: &[[f64; 3]], a: usize, b: usize, eps: f64, keep: &mut [bool]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_balanced() {
+        let opts = RecordOptions { moves: true, raw: true, clicks: true, wheel: true, keys: true, precision: Precision::High };
+        let mut s = RecordSink::new(opts, (0, 0));
+        let at = |ms: u64| s.t0 + std::time::Duration::from_millis(ms);
+        let (a, b, c, d, e, f) = (at(1), at(2), at(3), at(4), at(5), at(6));
+        s.on_key(a, 0x78, 0x43, false, false); // released, pressed before the start
+        s.on_key(b, 0x57, 0x11, false, true); // W, never released
+        s.on_key(c, 0x20, 0x39, false, true);
+        s.on_key(d, 0x20, 0x39, false, false);
+        s.on_key(e, 0xA2, 0x1D, false, true); // Ctrl of the stop hotkey
+        s.on_key(f, 0xA2, 0x1D, false, true);
+        s.finish();
+        let got: Vec<(String, u64)> =
+            s.events.iter().map(|e| (e[0].as_str().unwrap().to_string(), e[2].as_u64().unwrap())).collect();
+        let want = [("kd", 0x57), ("kd", 0x20), ("ku", 0x20), ("ku", 0x57)];
+        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v)));
+    }
 
     #[test]
     fn straight_constant_speed_line_collapses() {

@@ -56,6 +56,12 @@ export function comboError(text: string): string | null {
   return bad ? `Unknown key “${bad}”` : null;
 }
 
+/** A hotkey is one key, optionally with modifiers. */
+export function hotkeyError(combo: string): string | null {
+  const mods = /^[lr]?(ctrl|alt|shift|win)$/;
+  return splitCombo(combo).filter((p) => !mods.test(p)).length > 1 ? "Use one key, optionally with Ctrl, Alt, Shift or Win" : null;
+}
+
 const PRETTY: Record<string, string> = {
   ctrl: "Ctrl", lctrl: "LCtrl", rctrl: "RCtrl", shift: "Shift", lshift: "LShift", rshift: "RShift", alt: "Alt", lalt: "LAlt",
   ralt: "RAlt", win: "Win", enter: "Enter", esc: "Esc", space: "Space", backspace: "⌫", tab: "Tab", delete: "Del",

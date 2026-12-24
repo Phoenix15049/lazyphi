@@ -48,6 +48,9 @@ export const store = reactive({
   canUndo: false,
   canRedo: false,
   onboarding: false,
+  version: "",
+  admin: false,
+  update: { state: "none", version: "", percent: 0 } as { state: "none" | "checking" | "available" | "loading"; version: string; percent: number },
 });
 
 // ================================================================== history
@@ -445,6 +448,38 @@ export async function requestClose(fromQuit = false) {
   await api.quit();
 }
 
+// ======================================================== restart & update
+/** Restart with administrator rights (Windows asks for permission). */
+export async function restartAsAdmin() {
+  if (!(await confirmDiscard())) return;
+  if (!(await api.restartAsAdmin(store.path))) toast("info", "LazyPhi keeps running without administrator rights.");
+}
+
+export async function checkForUpdate(manual = false) {
+  if (store.update.state === "checking" || store.update.state === "loading") return;
+  store.update.state = "checking";
+  try {
+    const v = await api.checkUpdate();
+    store.update = { state: v ? "available" : "none", version: v ?? "", percent: 0 };
+    if (!v && manual) toast("ok", "You have the latest version.");
+  } catch (e) {
+    store.update.state = "none";
+    if (manual) toast("error", String(e)); // being offline at start is fine
+  }
+}
+
+export async function installUpdate() {
+  if (store.update.state !== "available" || !(await confirmDiscard())) return;
+  store.update.state = "loading";
+  store.update.percent = 0;
+  try {
+    await api.installUpdate(store.path); // the app restarts
+  } catch (e) {
+    store.update.state = "available";
+    toast("error", String(e));
+  }
+}
+
 // ================================================================== toasts
 let toastId = 0;
 export function toast(kind: Toast["kind"], text: string) {
@@ -458,6 +493,9 @@ export function toast(kind: Toast["kind"], text: string) {
 let syncTimer: number | undefined;
 
 export async function init() {
+  const info = await api.appInfo();
+  store.version = info.version;
+  store.admin = info.admin;
   store.settings = await api.getSettings();
   if (!store.settings.onboarded) store.onboarding = true;
   store.hotkeys = await api.hotkeyStatus();
@@ -496,6 +534,17 @@ export async function init() {
   await listen<{ x: number; y: number; color: string; scale: number }>("cursor", (e) => (store.cursor = e.payload));
   await listen<string>("hotkey", (e) => (store.lastHotkey = { action: e.payload, at: Date.now() }));
   await listen<{ kind: Toast["kind"]; text: string }>("toast", (e) => toast(e.payload.kind, e.payload.text));
+  await listen<number>("update-progress", (e) => (store.update.percent = e.payload));
+  await listen("needs-admin", async () => {
+    const r = await confirm(
+      "This app runs as administrator",
+      "Windows blocks LazyPhi's keys and clicks there unless LazyPhi is started as administrator too.",
+      "Restart as admin",
+    );
+    if (r === "yes") restartAsAdmin();
+  });
+  if (info.file) openFile(info.file);
+  if (store.settings.check_updates) setTimeout(() => checkForUpdate(), 1500);
   await listen("request-close", () => requestClose());
   await listen("request-quit", () => requestClose(true));
 }

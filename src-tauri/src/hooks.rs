@@ -7,12 +7,22 @@
 //!   window makes sure one press fires once.
 //! * Hotkeys are handled entirely in Rust, so they work whether the UI is
 //!   focused, minimized, hidden in the tray, or busy.
-//! * The mouse hook and Raw Input are only installed while recording.
+//! * The mouse hook and Raw Input are only active while recording. Raw Input
+//!   then also delivers the keyboard as a second source, so a key is recorded
+//!   even if Windows skipped the hook (a game using 100 % CPU, or our own
+//!   window being focused - see below). Each key arrives from both sources and
+//!   is counted once.
+//!
+//! IMPORTANT: Windows does not call a low-level keyboard hook while a window
+//! of the *same process* is focused if that process has registered the
+//! keyboard for Raw Input. The window library does that by default, which is
+//! why lib.rs sets `DeviceEventFilter::Always`. Never register the keyboard
+//! for Raw Input outside of recording.
 //!
 //! Hook callbacks only touch a few mutexes and a channel, so they return in
 //! microseconds and add no noticeable input latency.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -28,7 +38,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-    RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+    RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -46,7 +56,10 @@ pub enum Action {
 
 pub enum HookMsg {
     Hotkey(Action),
+    /// The combo is complete (first key released).
     Captured(String),
+    /// Keys held so far while capturing.
+    CaptureProgress(String),
     /// Key tester report. `via`: "hook" (low-level keyboard hook) or
     /// "hotkey" (the RegisterHotKey fallback).
     KeyMonitor { combo: String, vk: u16, via: &'static str },
@@ -61,16 +74,60 @@ struct Binding {
 
 #[derive(Default)]
 struct Capture {
+    /// Keys pressed so far, in press order, exactly as reported (L/R).
     down: Vec<u16>,
-    held: HashSet<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Hook,
+    Raw,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyEvent {
+    at: Instant,
+    vk: u16,
+    scan: u16,
+    ext: bool,
+    down: bool,
+    source: Source,
+}
+
+/// Pairs up the two reports (hook + Raw Input) of one physical key event.
+#[derive(Default)]
+struct Pairing {
+    /// (key, down) -> unpaired reports from [hook, raw]
+    waiting: HashMap<(u16, bool), [VecDeque<Instant>; 2]>,
+}
+
+impl Pairing {
+    /// True if the other source already reported this event.
+    fn is_duplicate(&mut self, e: &KeyEvent) -> bool {
+        const KEEP: Duration = Duration::from_millis(400);
+        let q = self.waiting.entry((keys::normalize_vk(e.vk), e.down)).or_default();
+        for side in q.iter_mut() {
+            while side.front().is_some_and(|t| e.at.saturating_duration_since(*t) > KEEP) {
+                side.pop_front();
+            }
+        }
+        let (own, other) = if e.source == Source::Hook { (0, 1) } else { (1, 0) };
+        if q[other].pop_front().is_some() {
+            return true;
+        }
+        q[own].push_back(e.at);
+        false
+    }
 }
 
 struct Shared {
     tx: Sender<HookMsg>,
     bindings: Mutex<Vec<Binding>>,
     reg_ids: Mutex<HashMap<i32, Action>>,
-    held_hotkeys: Mutex<HashSet<u16>>,
-    swallow_up: Mutex<HashSet<u16>>,
+    /// Keys whose press we hid from other programs -> time of the last
+    /// report. Their auto-repeats and release are hidden too.
+    swallowed: Mutex<HashMap<u16, Instant>>,
+    pairing: Mutex<Pairing>,
     capture: Mutex<Option<Capture>>,
     monitor: AtomicBool,
     recorder: Mutex<Option<RecordSink>>,
@@ -109,8 +166,8 @@ pub fn start(tx: Sender<HookMsg>) {
         tx,
         bindings: Mutex::new(Vec::new()),
         reg_ids: Mutex::new(HashMap::new()),
-        held_hotkeys: Mutex::new(HashSet::new()),
-        swallow_up: Mutex::new(HashSet::new()),
+        swallowed: Mutex::new(HashMap::new()),
+        pairing: Mutex::new(Pairing::default()),
         capture: Mutex::new(None),
         monitor: AtomicBool::new(false),
         recorder: Mutex::new(None),
@@ -148,6 +205,13 @@ pub fn set_hotkeys(list: &[(Action, String)]) -> Vec<HotkeyStatus> {
     let mut status = Vec::new();
     for (action, combo) in list {
         match keys::parse_combo(combo) {
+            Ok(specs) if specs[..specs.len().saturating_sub(1)].iter().any(|k| !keys::is_modifier(k.vk)) => {
+                status.push(HotkeyStatus {
+                    action: *action,
+                    ok: false,
+                    error: "Use one key, optionally with Ctrl / Alt / Shift / Win".into(),
+                });
+            }
             Ok(specs) if !specs.is_empty() => {
                 let main = specs.last().unwrap().vk;
                 let mut mods = 0u32;
@@ -194,6 +258,8 @@ pub fn set_hotkeys(list: &[(Action, String)]) -> Vec<HotkeyStatus> {
 
 /// The next key/combo the user presses is sent as `HookMsg::Captured` (and
 /// swallowed, so e.g. F6 does not trigger playback while you assign it).
+/// All keys held together form the combo, in any order: it is complete when
+/// the first of them is released.
 pub fn start_capture() {
     *shared().capture.lock().unwrap() = Some(Capture::default());
 }
@@ -236,13 +302,22 @@ fn install_kb_hook() {
 
 pub fn start_recording(opts: RecordOptions) {
     let raw = opts.raw;
+    let kb = opts.keys;
+    *shared().pairing.lock().unwrap() = Pairing::default();
     *shared().recorder.lock().unwrap() = Some(RecordSink::new(opts, win::cursor_pos()));
-    on_hook_thread(move || mouse_capture(true, raw));
+    on_hook_thread(move || {
+        mouse_capture(true, raw);
+        raw_keyboard(kb);
+        install_kb_hook();
+    });
 }
 
 /// Stop recording and return (events, start position).
 pub fn stop_recording() -> Option<(Vec<serde_json::Value>, (i32, i32))> {
-    on_hook_thread(|| mouse_capture(false, false));
+    on_hook_thread(|| {
+        mouse_capture(false, false);
+        raw_keyboard(false);
+    });
     let mut sink = shared().recorder.lock().unwrap().take()?;
     sink.finish();
     Some((sink.events, sink.start_pos))
@@ -286,8 +361,10 @@ fn thread_main(ready: Sender<()>) {
                     let s = shared();
                     let action = s.reg_ids.lock().unwrap().get(&(msg.wParam as i32)).copied();
                     if let Some(a) = action {
-                        if s.monitor.load(Ordering::Relaxed) {
-                            let vk = ((msg.lParam as usize >> 16) & 0xFFFF) as u16;
+                        let vk = ((msg.lParam as usize >> 16) & 0xFFFF) as u16;
+                        if crate::input::just_injected(vk) {
+                            // the macro itself pressed this key
+                        } else if s.monitor.load(Ordering::Relaxed) {
                             let _ = s.tx.send(HookMsg::KeyMonitor { combo: keys::combo_from_vks(&[vk]), vk, via: "hotkey" });
                         } else {
                             fire(a);
@@ -342,6 +419,18 @@ fn mouse_capture(on: bool, raw: bool) {
     }
 }
 
+/// Keyboard Raw Input, only while recording (see the module docs).
+fn raw_keyboard(on: bool) {
+    let hwnd = RAW_HWND.with(|h| h.get());
+    let dev = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd as HWND } else { null_mut() },
+    };
+    unsafe { RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
 fn fire(action: Action) {
     let s = shared();
     {
@@ -357,7 +446,8 @@ fn fire(action: Action) {
     let _ = s.tx.send(HookMsg::Hotkey(action));
 }
 
-fn mods_match(required: u32) -> bool {
+/// `main` is the hotkey's own key; if that is a modifier it is not counted.
+fn mods_match(required: u32, main: u16) -> bool {
     if required == 0 {
         return true;
     }
@@ -365,9 +455,9 @@ fn mods_match(required: u32) -> bool {
         (MOD_CONTROL, [0x11, 0xA2, 0xA3]),
         (MOD_ALT, [0x12, 0xA4, 0xA5]),
         (MOD_SHIFT, [0x10, 0xA0, 0xA1]),
-        (MOD_WIN, [0x5B, 0x5C, 0x5C]),
+        (MOD_WIN, [0x5B, 0x5B, 0x5C]),
     ];
-    groups.iter().all(|(bit, vks)| {
+    groups.iter().filter(|(_, vks)| vks[0] != main as i32).all(|(bit, vks)| {
         let held = vks.iter().any(|v| win::key_down_now(*v));
         held == (required & bit != 0)
     })
@@ -377,69 +467,91 @@ fn mods_match(required: u32) -> bool {
 
 unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let at = Instant::now();
         let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if k.dwExtraInfo != INJECT_MARKER && handle_key(at, k, wparam as u32) {
+        let msg = wparam as u32;
+        let e = KeyEvent {
+            at: Instant::now(),
+            vk: k.vkCode as u16,
+            scan: k.scanCode as u16,
+            ext: k.flags & LLKHF_EXTENDED != 0,
+            down: msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+            source: Source::Hook,
+        };
+        if k.dwExtraInfo != INJECT_MARKER && handle_key(e) {
             return 1;
         }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
-/// Returns true to swallow the key.
-fn handle_key(at: Instant, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
-    let s = shared();
-    let vk = k.vkCode as u16;
-    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+/// A held key repeats at least this often; a longer silence means its release
+/// was missed and the next report is a new press.
+const REPEAT_GAP: Duration = Duration::from_millis(1200);
 
-    // 1. capturing a combo for a setting / step
+/// Returns true to swallow the key.
+fn handle_key(e: KeyEvent) -> bool {
+    let s = shared();
+    let KeyEvent { at, vk, down, .. } = e;
+
+    if is_recording() && s.pairing.lock().unwrap().is_duplicate(&e) {
+        return e.source == Source::Hook && s.swallowed.lock().unwrap().contains_key(&vk);
+    }
+
+    // 1. repeats / release of a key we swallowed earlier
+    {
+        let mut sw = s.swallowed.lock().unwrap();
+        if down {
+            if let Some(last) = sw.get_mut(&vk) {
+                if at.saturating_duration_since(*last) < REPEAT_GAP {
+                    *last = at;
+                    return true;
+                }
+                sw.remove(&vk);
+            }
+        } else if sw.remove(&vk).is_some() && s.capture.lock().unwrap().is_none() {
+            return true;
+        }
+    }
+
+    // 2. capturing a combo for a setting / step
     {
         let mut cap = s.capture.lock().unwrap();
         if let Some(c) = cap.as_mut() {
-            let nvk = keys::normalize_vk(vk);
-            let mut done = None;
-            if down {
-                if c.held.insert(nvk) && !c.down.contains(&nvk) {
-                    c.down.push(nvk);
-                }
-                if !keys::is_modifier(nvk) {
-                    done = Some(keys::combo_from_vks(&c.down));
-                }
-            } else {
-                c.held.remove(&nvk);
-                if c.held.is_empty() && !c.down.is_empty() {
-                    done = Some(keys::combo_from_vks(&c.down));
-                }
-            }
-            if let Some(combo) = done {
-                // swallow the releases of keys that are still down
-                let mut sw = s.swallow_up.lock().unwrap();
-                for v in &c.held {
-                    sw.insert(*v);
-                    for raw in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5C] {
-                        if keys::normalize_vk(raw) == *v {
-                            sw.insert(raw);
-                        }
+            let combo = |vks: &[u16]| {
+                let mut out: Vec<u16> = Vec::new();
+                for v in vks.iter().map(|v| keys::normalize_vk(*v)) {
+                    if !out.contains(&v) {
+                        out.push(v);
                     }
                 }
-                sw.insert(vk);
-                *cap = None;
-                let _ = s.tx.send(HookMsg::Captured(combo));
+                keys::combo_from_vks(&out)
+            };
+            if down {
+                if !c.down.contains(&vk) {
+                    c.down.push(vk);
+                    let _ = s.tx.send(HookMsg::CaptureProgress(combo(&c.down)));
+                }
+                return true;
             }
+            if !c.down.contains(&vk) {
+                return false; // was already held when capturing started
+            }
+            let done = combo(&c.down);
+            // keep hiding the keys that are still held
+            let mut sw = s.swallowed.lock().unwrap();
+            for v in c.down.iter().filter(|v| **v != vk) {
+                sw.insert(*v, at);
+            }
+            *cap = None;
+            let _ = s.tx.send(HookMsg::Captured(done));
             return true;
         }
     }
 
-    // 2. release of a key we swallowed earlier
-    if !down {
-        s.held_hotkeys.lock().unwrap().remove(&vk);
-        if s.swallow_up.lock().unwrap().remove(&vk) {
-            return true;
-        }
-    }
+    let monitor = s.monitor.load(Ordering::Relaxed);
 
     // 3. hotkey tester
-    if down && s.monitor.load(Ordering::Relaxed) {
+    if down && monitor {
         let mut held: Vec<u16> = [0x11u16, 0x12, 0x10, 0x5B]
             .into_iter()
             .filter(|m| win::key_down_now(*m as i32) && *m != keys::normalize_vk(vk))
@@ -449,20 +561,25 @@ fn handle_key(at: Instant, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     }
 
     // 4. global hotkeys (only reported, not triggered, while testing keys)
-    if down && !s.monitor.load(Ordering::Relaxed) {
-        let hit = s.bindings.lock().unwrap().iter().find(|b| b.vk == vk && mods_match(b.mods)).map(|b| b.action);
+    if down && !monitor {
+        let nvk = keys::normalize_vk(vk);
+        let hit = s
+            .bindings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| (b.vk == vk || b.vk == nvk) && mods_match(b.mods, nvk))
+            .map(|b| b.action);
         if let Some(action) = hit {
-            if s.held_hotkeys.lock().unwrap().insert(vk) {
-                fire(action); // first press, not auto-repeat
-            }
-            s.swallow_up.lock().unwrap().insert(vk);
+            s.swallowed.lock().unwrap().insert(vk, at);
+            fire(action); // auto-repeats never get here (see 1.)
             return true;
         }
     }
 
     // 5. recording
     if let Some(sink) = s.recorder.lock().unwrap().as_mut() {
-        sink.on_key(at, vk, k.scanCode as u16, k.flags & LLKHF_EXTENDED != 0, down);
+        sink.on_key(at, vk, e.scan, e.ext, down);
     }
     false
 }
@@ -510,6 +627,20 @@ unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             &mut size,
             size_of::<RAWINPUTHEADER>() as u32,
         );
+        if n != u32::MAX && n > 0 && raw.header.dwType == RIM_TYPEKEYBOARD {
+            let k = raw.data.keyboard;
+            // 0xFF: padding codes of multi-byte keys, not real keys
+            if k.VKey != 0xFF && k.ExtraInformation as usize != INJECT_MARKER && is_recording() {
+                handle_key(KeyEvent {
+                    at,
+                    vk: k.VKey,
+                    scan: k.MakeCode,
+                    ext: k.Flags & 0x02 != 0,
+                    down: k.Flags & 0x01 == 0,
+                    source: Source::Raw,
+                });
+            }
+        }
         if n != u32::MAX && n > 0 && raw.header.dwType == RIM_TYPEMOUSE {
             let m = raw.data.mouse;
             let absolute = m.usFlags & 0x01 != 0;
@@ -521,4 +652,38 @@ unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(at: Instant, vk: u16, down: bool, source: Source) -> KeyEvent {
+        KeyEvent { at, vk, scan: 0, ext: false, down, source }
+    }
+
+    #[test]
+    fn both_sources_count_once() {
+        let t = Instant::now();
+        let mut p = Pairing::default();
+        // a quick double tap; the raw reports arrive late, as a batch. The
+        // hook names Ctrl left/right, Raw Input does not.
+        for down in [true, false, true, false] {
+            assert!(!p.is_duplicate(&ev(t, 0xA2, down, Source::Hook)));
+        }
+        for down in [true, false, true, false] {
+            assert!(p.is_duplicate(&ev(t, 0x11, down, Source::Raw)));
+        }
+    }
+
+    #[test]
+    fn key_missed_by_the_hook_still_counts() {
+        let t = Instant::now();
+        let mut p = Pairing::default();
+        assert!(!p.is_duplicate(&ev(t, 0x20, true, Source::Raw)));
+        assert!(!p.is_duplicate(&ev(t, 0x20, false, Source::Raw)));
+        // stale entries do not hide later presses
+        let later = t + Duration::from_secs(1);
+        assert!(!p.is_duplicate(&ev(later, 0x20, true, Source::Hook)));
+    }
 }

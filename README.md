@@ -32,7 +32,8 @@ Most auto-clickers do one thing: click, fast. LazyPhi is a small, precise automa
 - **🎯 Pixel-exact on any display.** Every coordinate is a *physical* screen pixel, so 125 %, 150 % or mixed-DPI monitors never shift a click.
 - **🎮 Made for games, too.** Keys are sent as hardware scan codes and the cursor can move by *raw relative motion*, which turns 3D game cameras the way a real mouse does. Hold W for 3 s, keep the left button down, sprint while clicking.
 - **⏺ Record once, replay perfectly.** Moves, clicks, wheel and keys are captured with sub-millisecond timestamps and replayed on a 1 ms timer. Choose how much detail to keep.
-- **⌨ Hotkeys that never miss.** Two independent paths (a low-level keyboard hook *and* a system hotkey) catch F6 / F7 / F9 whether LazyPhi is focused, minimized, hidden in the tray, or behind a full-screen game.
+- **⌨ Hotkeys that never miss.** Two independent paths (a low-level keyboard hook *and* a system hotkey) catch F6 / F7 / F9 (or any keys you choose) whether LazyPhi is focused, minimized, hidden in the tray, or behind a full-screen game. The game itself never sees them.
+- **⬆ Updates itself.** LazyPhi checks GitHub at start and updates with one click.
 - **🪶 Light.** A ~4 MB native Rust core with a tiny web UI. While a macro runs, the window gets out of the way and a click-through status pill shows progress instead.
 
 ## 📸 Screenshots
@@ -74,7 +75,7 @@ Most auto-clickers do one thing: click, fast. LazyPhi is a small, precise automa
 | <kbd>Space</kbd> | Play | editor focused |
 | <kbd>Ctrl</kbd> <kbd>Z</kbd> / <kbd>Y</kbd> · <kbd>C</kbd> / <kbd>V</kbd> · <kbd>D</kbd> · <kbd>T</kbd> | Undo / redo · copy / paste · duplicate · test step | editor focused |
 
-All three global hotkeys can be changed in **Settings**, and **Test your keys** shows exactly what LazyPhi receives.
+All three global hotkeys can be changed in **Settings** to any key or combination, and **Test your keys** shows exactly what LazyPhi receives.
 
 ## 🧩 Features
 
@@ -99,7 +100,7 @@ Every step can be enabled or disabled, tested on its own (<kbd>Ctrl</kbd>+<kbd>T
 | **Balanced** *(default)* | up to 250 samples/s | everything; looks identical, a fraction of the size |
 | **Smooth** | only the shape of the path; playback glides between points | long recordings |
 
-Recordings replay as **Positions** (desktop and apps), **Raw** (relative motion for game cameras) or **Clicks only**. You can open a recording to trim it, delete events, cap long pauses or turn it into ordinary editable steps.
+Mouse and keyboard are recorded together. Recordings replay as **Positions** (desktop and apps), **Raw** (relative motion for game cameras) or **Clicks only**; **Auto** picks Raw when the mouse was steering a 3D camera. You can open a recording to trim it, delete events, cap long pauses or turn it into ordinary editable steps.
 
 ### Little things that matter
 
@@ -112,9 +113,11 @@ Recordings replay as **Positions** (desktop and apps), **Raw** (relative motion 
 
 ## 🎮 Tips for games
 
+- **Start from inside the game** with the hotkey. If you prefer the Play button, set a *Delay after clicking Play* in Settings.
+- **Hotkey already used by the game?** Choose another one in **Settings**.
 - **Camera not turning?** Use *Move relative*, or replay recordings in **Raw** mode. Many games ignore absolute cursor jumps.
-- **Clicks not registering?** Raise *Press time* to 30–60 ms; some games poll input once per frame.
-- **Game runs as administrator?** Then run LazyPhi as administrator too. Windows blocks input from normal apps into elevated ones.
+- **Presses not registering?** Keep *Game-friendly input* on: presses last at least 60 ms, because games read input only once per frame. Turn it off for maximum click speed.
+- **Game runs as administrator?** Then use *Restart as admin* in Settings (LazyPhi tells you when this is the reason). Windows blocks input from normal apps into elevated ones.
 - **Anti-cheat**: some online games forbid automation tools. Respect the rules of the games you play.
 
 ## 🛠 Build from source
@@ -146,6 +149,7 @@ src-tauri/src/
   input.rs                SendInput: scan codes, raw motion, unicode text
   hooks.rs                keyboard/mouse hooks, raw input, global hotkeys
   recorder.rs             recording, precision modes, path simplification
+  updater.rs              self-update from GitHub Releases
   picker.rs               native full-screen point / region picker
   lib.rs                  app glue: commands, tray, windows, status pill
 .github/workflows/        CI: builds every push, publishes tagged releases
@@ -158,11 +162,11 @@ src-tauri/src/
 Push a version tag and GitHub Actions builds and publishes everything:
 
 ```powershell
-git tag v2.0.0
-git push origin v2.0.0
+git tag v2.1.0
+git push origin v2.1.0
 ```
 
-The release gets the portable `LazyPhi.exe` and the `…-setup.exe` installer.
+The release gets the portable `LazyPhi.exe` and the `…-setup.exe` installer and `latest.json`, which the in-app updater reads (version, size and SHA-256 of the exe).
 
 ## 📄 License
 

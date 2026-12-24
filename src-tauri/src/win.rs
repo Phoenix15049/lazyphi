@@ -258,3 +258,162 @@ pub fn open_url(url: &str) -> bool {
     };
     r as isize > 32
 }
+
+// ------------------------------------------------------- games & elevation
+
+pub fn foreground() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow() as isize }
+}
+
+fn pid_of(hwnd: isize) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
+    pid
+}
+
+/// Does the focused window belong to LazyPhi?
+pub fn we_have_focus() -> bool {
+    let h = foreground();
+    h != 0 && pid_of(h) == std::process::id()
+}
+
+/// Another program's focused window that covers a whole monitor (not the
+/// desktop itself, and not just a maximized window).
+fn foreground_fullscreen() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowLongW, GWL_STYLE, WS_CAPTION};
+    let h = foreground();
+    if h == 0 || we_have_focus() {
+        return false;
+    }
+    unsafe {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h as _, buf.as_mut_ptr(), 64);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if class == "Progman" || class == "WorkerW" {
+            return false;
+        }
+        if GetWindowLongW(h as _, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(h as _, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let (r, m) = (window_rect(h), mi.rcMonitor);
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+fn cursor_hidden() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+    unsafe {
+        let mut ci: CURSORINFO = zeroed();
+        ci.cbSize = size_of::<CURSORINFO>() as u32;
+        GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0
+    }
+}
+
+/// The program hid the cursor *and* confined it: a 3D game is steering with
+/// the mouse. (Hidden alone is not enough - editors hide it while you type.)
+pub fn cursor_locked() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClipCursor;
+    if !cursor_hidden() {
+        return false;
+    }
+    let mut r: RECT = unsafe { zeroed() };
+    unsafe { GetClipCursor(&mut r) };
+    let (_, _, w, h) = virtual_screen();
+    r.right - r.left < w || r.bottom - r.top < h
+}
+
+/// The mouse currently drives a camera rather than a cursor.
+pub fn mouse_look() -> bool {
+    cursor_locked() || (cursor_hidden() && foreground_fullscreen())
+}
+
+/// The user is inside a game: do not take the focus away (exclusive
+/// full-screen games would minimize).
+pub fn in_game() -> bool {
+    !we_have_focus() && (foreground_fullscreen() || cursor_locked())
+}
+
+/// Some(true) = elevated, None = Windows does not let us look.
+fn process_elevated(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return None;
+        }
+        let mut token = null_mut();
+        let ok = OpenProcessToken(p, TOKEN_QUERY, &mut token);
+        CloseHandle(p);
+        if ok == 0 {
+            return None;
+        }
+        let mut e: TOKEN_ELEVATION = zeroed();
+        let mut len = 0;
+        let ok = GetTokenInformation(token, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        CloseHandle(token);
+        (ok != 0).then_some(e.TokenIsElevated != 0)
+    }
+}
+
+pub fn is_elevated() -> bool {
+    process_elevated(std::process::id()) == Some(true)
+}
+
+/// The focused program runs as administrator and we do not: Windows silently
+/// drops all our input to it and hides its input from us.
+pub fn foreground_blocks_us() -> bool {
+    let h = foreground();
+    h != 0 && !we_have_focus() && !is_elevated() && process_elevated(pid_of(h)) != Some(false)
+}
+
+/// Show a window at a position, on top, without ever taking the focus.
+pub fn show_overlay(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+    unsafe { SetWindowPos(hwnd as _, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+}
+
+pub fn hide_overlay(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+}
+
+// ----------------------------------------------------------------- restart
+
+/// Start this exe again; the new process waits for this one to exit first.
+/// `admin` shows the Windows permission prompt. False if it was declined.
+pub fn relaunch(exe: &std::path::Path, admin: bool, open: Option<&str>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let mut args = format!("--wait {}", std::process::id());
+    if let Some(p) = open.filter(|p| !p.contains('"')) {
+        args += &format!(" --open \"{p}\"");
+    }
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (verb, args) = (wide(if admin { "runas" } else { "open" }), wide(&args));
+    let r = unsafe {
+        ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL)
+    };
+    r as isize > 32
+}
+
+/// Wait until another process has exited (at most `ms`).
+pub fn wait_for_exit(pid: u32, ms: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !p.is_null() {
+            WaitForSingleObject(p, ms);
+            CloseHandle(p);
+        }
+    }
+}

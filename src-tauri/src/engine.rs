@@ -9,9 +9,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::input::{InputSim, WHEEL_DELTA};
-use crate::keys::parse_combo;
+use crate::keys::{parse_combo, KeySpec};
 use crate::timing::{Cancelled, Clock};
 use crate::win::{self, Rng};
+
+// Game-friendly input. Games read the keyboard and mouse once per frame or
+// tick (GTA San Andreas: 25-30 fps, Minecraft: 20 ticks/s = 50 ms), so a press
+// or a gap shorter than that can be missed completely.
+const GAME_PRESS: f64 = 0.060; // shortest press
+const GAME_GAP: f64 = 0.055; // shortest release before the same key again
+const GAME_STAGGER: f64 = 0.012; // between the keys of a combo
 
 const MOVE_STEP: f64 = 0.004; // ~250 Hz cursor updates while gliding
 
@@ -62,6 +69,7 @@ struct Inner {
     paused: AtomicBool,
     running: AtomicBool,
     failsafe: AtomicBool,
+    game_input: AtomicBool,
     reason: Mutex<String>,
     last_set: Mutex<Option<(i32, i32)>>,
     sim: InputSim,
@@ -118,6 +126,7 @@ impl Engine {
                 paused: AtomicBool::new(false),
                 running: AtomicBool::new(false),
                 failsafe: AtomicBool::new(true),
+                game_input: AtomicBool::new(true),
                 reason: Mutex::new(String::new()),
                 last_set: Mutex::new(None),
                 sim: InputSim::new(),
@@ -138,9 +147,14 @@ impl Engine {
         self.inner.failsafe.store(on, Ordering::SeqCst);
     }
 
-    /// Start playback. `rows[i]` is the original row index of `actions[i]`
+    /// Keep every press long enough for games to notice it.
+    pub fn set_game_input(&self, on: bool) {
+        self.inner.game_input.store(on, Ordering::SeqCst);
+    }
+
+    /// Start playback after `lead_s` seconds. `rows[i]` is the original row index of `actions[i]`
     /// (used for highlighting); disabled steps are skipped.
-    pub fn play(&self, actions: Vec<Value>, rows: Vec<i64>, playback: Playback) -> Result<(), String> {
+    pub fn play(&self, actions: Vec<Value>, rows: Vec<i64>, playback: Playback, lead_s: f64) -> Result<(), String> {
         if self.is_running() {
             return Err("Already running".into());
         }
@@ -162,7 +176,7 @@ impl Engine {
         (inner.emit)(EngineEvent::State("running"));
         std::thread::Builder::new()
             .name("lazyphi-player".into())
-            .spawn(move || run(inner, items, playback))
+            .spawn(move || run(inner, items, playback, lead_s))
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -187,7 +201,7 @@ impl Engine {
 
 // ------------------------------------------------------------------ runner
 
-fn run(inner: Arc<Inner>, items: Vec<(i64, Value)>, pb: Playback) {
+fn run(inner: Arc<Inner>, items: Vec<(i64, Value)>, pb: Playback, lead_s: f64) {
     let ci = inner.clone();
     let check = move || -> Result<f64, Cancelled> {
         let reason = || {
@@ -215,8 +229,16 @@ fn run(inner: Arc<Inner>, items: Vec<(i64, Value)>, pb: Playback) {
         }
         Ok(0.0)
     };
-    let mut r = Runner { inner: inner.clone(), clock: Clock::new(check), speed: pb.speed.max(0.01), rng: Rng::new() };
-    let result = r.run_all(&items, &pb);
+    let game = inner.game_input.load(Ordering::SeqCst);
+    let mut r = Runner {
+        inner: inner.clone(),
+        clock: Clock::new(check),
+        speed: pb.speed.max(0.01),
+        rng: Rng::new(),
+        game,
+        released: Default::default(),
+    };
+    let result = r.clock.sleep(lead_s).and_then(|_| r.run_all(&items, &pb));
     inner.sim.release_all();
     inner.running.store(false, Ordering::SeqCst);
     inner.paused.store(false, Ordering::SeqCst);
@@ -234,6 +256,10 @@ struct Runner<F: FnMut() -> Result<f64, Cancelled>> {
     clock: Clock<F>,
     speed: f64,
     rng: Rng,
+    /// Game-friendly input is on.
+    game: bool,
+    /// When each key / button was last released (clock time).
+    released: std::collections::HashMap<String, f64>,
 }
 
 type R = Result<(), Cancelled>;
@@ -323,15 +349,20 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
             "hold_mouse" => {
                 self.go(a)?;
                 let b = gs(a, "button", "left");
-                self.sim().button(b, true);
+                self.press_button(b)?;
                 self.sleep_ms(gf(a, "duration_ms", 1000.0))?;
-                self.sim().button(b, false);
+                self.release_button(b);
                 Ok(())
             }
             "mouse_down" | "mouse_up" => {
                 self.go(a)?;
-                self.sim().button(gs(a, "button", "left"), t == "mouse_down");
-                Ok(())
+                let b = gs(a, "button", "left");
+                if t == "mouse_down" {
+                    self.press_button(b)
+                } else {
+                    self.release_button(b);
+                    Ok(())
+                }
             }
             "move" => {
                 let (x, y) = self.point(a, "x", "y");
@@ -343,25 +374,14 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
             "key_press" => self.key_press(a),
             "hold_key" => {
                 let keys = parse_combo(gs(a, "keys", "")).unwrap_or_default();
-                for k in &keys {
-                    self.sim().key(*k, true);
-                }
+                self.press_keys(&keys)?;
                 self.sleep_ms(gf(a, "duration_ms", 1000.0))?;
-                for k in keys.iter().rev() {
-                    self.sim().key(*k, false);
-                }
+                self.release_keys(&keys);
                 Ok(())
             }
-            "key_down" => {
-                for k in parse_combo(gs(a, "keys", "")).unwrap_or_default() {
-                    self.sim().key(k, true);
-                }
-                Ok(())
-            }
+            "key_down" => self.press_keys(&parse_combo(gs(a, "keys", "")).unwrap_or_default()),
             "key_up" => {
-                for k in parse_combo(gs(a, "keys", "")).unwrap_or_default().iter().rev() {
-                    self.sim().key(*k, false);
-                }
+                self.release_keys(&parse_combo(gs(a, "keys", "")).unwrap_or_default());
                 Ok(())
             }
             "type_text" => {
@@ -388,6 +408,57 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
 
     fn sleep_ms(&mut self, ms: f64) -> R {
         self.clock.sleep(ms / 1000.0 / self.speed)
+    }
+
+    /// How long a tap stays down.
+    fn hold_tap(&mut self, a: &Value) -> R {
+        let s = gf(a, "hold_ms", 60.0) / 1000.0 / self.speed;
+        self.clock.sleep(if self.game { s.max(GAME_PRESS) } else { s })
+    }
+
+    /// Games: the release must last a frame too, or two quick taps of the same
+    /// key look like one long press.
+    fn gap_before(&mut self, id: &str) -> R {
+        if self.game {
+            if let Some(t) = self.released.get(id) {
+                let until = t + GAME_GAP;
+                return self.clock.wait_until(until);
+            }
+        }
+        Ok(())
+    }
+
+    fn press_button(&mut self, b: &str) -> R {
+        self.gap_before(b)?;
+        self.sim().button(b, true);
+        Ok(())
+    }
+
+    fn release_button(&mut self, b: &str) {
+        self.sim().button(b, false);
+        self.released.insert(b.to_string(), self.clock.now());
+    }
+
+    /// Press all keys in order and keep them down.
+    fn press_keys(&mut self, keys: &[KeySpec]) -> R {
+        for k in keys {
+            self.gap_before(&format!("vk{}", k.vk))?;
+        }
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 && self.game {
+                self.clock.sleep(GAME_STAGGER)?;
+            }
+            self.sim().key(*k, true);
+        }
+        Ok(())
+    }
+
+    fn release_keys(&mut self, keys: &[KeySpec]) {
+        let now = self.clock.now();
+        for k in keys.iter().rev() {
+            self.sim().key(*k, false);
+            self.released.insert(format!("vk{}", k.vk), now);
+        }
     }
 
     fn move_abs(&self, x: i32, y: i32) {
@@ -443,8 +514,16 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
         if gs(a, "target", "point") == "current" {
             return Ok(win::cursor_pos());
         }
+        if self.game && win::cursor_locked() {
+            // A 3D game owns the mouse: a jump to a screen position would spin
+            // the camera instead of moving a cursor. Click where it looks.
+            return Ok(win::cursor_pos());
+        }
         let (x, y) = self.point(a, "x", "y");
         self.glide(x, y, gf(a, "move_ms", 0.0), gs(a, "curve", "smooth"))?;
+        if self.game {
+            self.clock.sleep(GAME_STAGGER)?; // let the target notice the cursor
+        }
         Ok((x, y))
     }
 
@@ -453,9 +532,9 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
         let b = gs(a, "button", "left");
         let n = gi(a, "clicks", 1).max(1);
         for i in 0..n {
-            self.sim().button(b, true);
-            self.sleep_ms(gf(a, "hold_ms", 30.0))?;
-            self.sim().button(b, false);
+            self.press_button(b)?;
+            self.hold_tap(a)?;
+            self.release_button(b);
             if i + 1 < n {
                 self.sleep_ms(gf(a, "interval_ms", 80.0))?;
             }
@@ -519,13 +598,9 @@ impl<F: FnMut() -> Result<f64, Cancelled>> Runner<F> {
         let keys = parse_combo(gs(a, "keys", "")).unwrap_or_default();
         let n = gi(a, "count", 1).max(1);
         for i in 0..n {
-            for k in &keys {
-                self.sim().key(*k, true);
-            }
-            self.sleep_ms(gf(a, "hold_ms", 30.0))?;
-            for k in keys.iter().rev() {
-                self.sim().key(*k, false);
-            }
+            self.press_keys(&keys)?;
+            self.hold_tap(a)?;
+            self.release_keys(&keys);
             if i + 1 < n {
                 self.sleep_ms(gf(a, "interval_ms", 80.0))?;
             }

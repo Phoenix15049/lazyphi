@@ -84,7 +84,7 @@ const list: Spec[] = [
     fields: [
       BUTTON, TARGET, POINT,
       { key: "clicks", label: "Clicks", kind: "int", default: 1, min: 1, max: 1000, tip: "2 = double click" },
-      { key: "hold_ms", label: "Press time", kind: "int", default: 30, max: 600000, step: 10, suffix: "ms", tip: "How long the button stays down. Some games need 20-60 ms." },
+      { key: "hold_ms", label: "Press time", kind: "int", default: 60, max: 600000, step: 10, suffix: "ms", tip: "How long the button stays down. With game-friendly input (Settings) at least 60 ms." },
       { key: "interval_ms", label: "Between clicks", kind: "int", default: 80, max: 600000, step: 10, suffix: "ms", visible: (a) => Number(a.clicks) > 1 },
       JITTER, MOVE_MS, CURVE,
     ],
@@ -157,11 +157,11 @@ const list: Spec[] = [
   // ------------------------------------------------------------- keyboard
   {
     type: "key_press", label: "Press key", category: "Keyboard", icon: Keyboard, color: C.key,
-    blurb: "Tap a key or a shortcut like ctrl+s",
+    blurb: "Tap a key, or several together like ctrl+space",
     fields: [
       { key: "keys", label: "Key", kind: "keys", default: "enter" },
       { key: "count", label: "Times", kind: "int", default: 1, min: 1, max: 100000 },
-      { key: "hold_ms", label: "Press time", kind: "int", default: 30, max: 600000, step: 10, suffix: "ms" },
+      { key: "hold_ms", label: "Press time", kind: "int", default: 60, max: 600000, step: 10, suffix: "ms", tip: "How long the keys stay down. With game-friendly input (Settings) at least 60 ms." },
       { key: "interval_ms", label: "Between presses", kind: "int", default: 80, max: 600000, step: 10, suffix: "ms", visible: (a) => Number(a.count) > 1 },
     ],
     describe: (a) => `${a.keys}${Number(a.count) > 1 ? ` ×${a.count}` : ""}`,

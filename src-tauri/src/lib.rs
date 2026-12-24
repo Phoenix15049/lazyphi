@@ -13,6 +13,7 @@ pub mod picker;
 pub mod recorder;
 pub mod settings;
 pub mod timing;
+pub mod updater;
 pub mod win;
 
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, DeviceEventFilter, Emitter, Manager, WebviewWindow, WindowEvent};
 
 use engine::{Engine, EngineEvent, Playback};
 use hooks::{Action, HookMsg};
@@ -59,13 +60,22 @@ struct Core {
     current: Mutex<(Vec<Value>, Playback)>,
     rec: Mutex<RecState>,
     rec_gen: AtomicU64,
-    rec_source_ui: AtomicBool,
+    rec_look: AtomicBool,
     hidden_by_us: AtomicBool,
     play_state: Mutex<(&'static str, i64, u64, u64)>, // state, step, it, total
     /// Step/iteration changed since the UI ticker last pushed it. The engine
     /// thread only sets this flag - it never waits on the UI or a window.
     ui_dirty: AtomicBool,
     main_hwnd: AtomicIsize,
+    indicator_hwnd: AtomicIsize,
+    /// The program in front runs as administrator and we do not.
+    blocked: AtomicBool,
+    /// Bumped whenever the pill shows something new (see `notice`).
+    indicator_gen: AtomicU64,
+    /// The update found by the last check.
+    update: Mutex<Option<updater::Release>>,
+    /// Macro to open at start (kept across a restart).
+    initial_file: Mutex<Option<String>>,
     indicator_shown: AtomicBool,
     capture_waiter: Mutex<Option<Sender<String>>>,
     tray: Mutex<Option<TrayItems>>,
@@ -102,6 +112,17 @@ impl Core {
             let _ = w.set_focus();
         }
         self.hidden_by_us.store(false, Ordering::SeqCst);
+    }
+
+    /// Bring the window back after playing / recording, unless the user is in a
+    /// game: taking the focus would minimize it. Returns whether it was shown.
+    fn restore_main(&self) -> bool {
+        if win::in_game() {
+            self.hidden_by_us.store(false, Ordering::SeqCst);
+            return false;
+        }
+        self.show_main();
+        true
     }
 
     /// Minimize according to the user's preference (tray or taskbar).
@@ -160,14 +181,16 @@ impl Core {
 
     // ---------------------------------------------------------- indicator
     fn indicator(&self, kind: &str, title: &str, detail: &str) {
-        if !self.settings().show_indicator {
+        let s = self.settings();
+        if !s.show_indicator {
             return;
         }
         let Some(w) = self.app.get_webview_window("indicator") else { return };
-        let s = self.settings();
+        self.indicator_gen.fetch_add(1, Ordering::SeqCst);
         let hint = match kind {
             "rec" | "countdown" => format!("{} stop", s.hotkey_record.to_uppercase()),
-            _ => format!("{} stop  ·  {} pause", s.hotkey_play.to_uppercase(), s.hotkey_pause.to_uppercase()),
+            "play" | "pause" => format!("{} stop  ·  {} pause", s.hotkey_play.to_uppercase(), s.hotkey_pause.to_uppercase()),
+            _ => String::new(),
         };
         let _ = self.app.emit_to(
             "indicator",
@@ -175,24 +198,50 @@ impl Core {
             json!({ "kind": kind, "title": title, "detail": detail, "hint": hint }),
         );
         if !self.indicator_shown.swap(true, Ordering::SeqCst) {
+            // Shown and hidden with plain Win32 calls only: Tauri's show()
+            // activates the window, so the keys of a macro would go to the
+            // pill instead of the game.
             if let Ok(Some(m)) = w.primary_monitor() {
                 let scale = m.scale_factor();
-                let (ww, wh) = ((520.0 * scale) as u32, (64.0 * scale) as u32);
-                let x = m.position().x + (m.size().width as i32 - ww as i32) / 2;
+                let (ww, wh) = ((520.0 * scale) as i32, (64.0 * scale) as i32);
+                let x = m.position().x + (m.size().width as i32 - ww) / 2;
                 let y = m.position().y + (10.0 * scale) as i32;
-                let _ = w.set_size(PhysicalSize::new(ww, wh));
-                let _ = w.set_position(PhysicalPosition::new(x, y));
+                win::show_overlay(self.indicator_hwnd.load(Ordering::Relaxed), x, y, ww, wh);
             }
-            let _ = w.set_ignore_cursor_events(true);
-            let _ = w.show();
         }
     }
 
     fn hide_indicator(&self) {
         if self.indicator_shown.swap(false, Ordering::SeqCst) {
-            if let Some(w) = self.app.get_webview_window("indicator") {
-                let _ = w.hide();
+            win::hide_overlay(self.indicator_hwnd.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Show a message in the pill for a moment (the window is hidden).
+    fn notice(&self, kind: &str, title: &str, detail: &str) {
+        self.indicator(kind, title, detail);
+        let gen = self.indicator_gen.load(Ordering::SeqCst);
+        let me = core().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            if me.indicator_gen.load(Ordering::SeqCst) == gen {
+                me.hide_indicator();
             }
+        });
+    }
+
+    /// Windows ignores our input while an administrator program is in front.
+    /// Checked twice a second while playing or recording.
+    fn check_blocked(&self) {
+        if win::foreground_blocks_us() && !self.blocked.swap(true, Ordering::SeqCst) {
+            self.ui_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// After playing / recording: tell the window if input was blocked.
+    fn report_blocked(&self) {
+        if self.blocked.swap(false, Ordering::SeqCst) {
+            let _ = self.app.emit_to("main", "needs-admin", ());
         }
     }
 
@@ -229,9 +278,15 @@ impl Core {
         if *self.rec.lock().unwrap() != RecState::Idle {
             return Err("Stop recording first.".into());
         }
-        self.engine.set_failsafe(self.settings().failsafe);
-        self.engine.play(actions, rows, pb)?;
-        if hide && self.settings().hide_on_play {
+        let s = self.settings();
+        self.engine.set_failsafe(s.failsafe);
+        self.engine.set_game_input(s.game_input);
+        self.blocked.store(false, Ordering::SeqCst);
+        // Started from our own window: give the program behind it time to get
+        // the focus back, or the first keys are lost.
+        let lead = if win::we_have_focus() { (s.play_delay_s as f64).max(0.2) } else { 0.0 };
+        self.engine.play(actions, rows, pb, lead)?;
+        if hide && s.hide_on_play {
             self.hide_for_run();
         }
         Ok(())
@@ -245,20 +300,22 @@ impl Core {
             self.engine.stop();
             return;
         }
+        if source == Source::Hotkey && self.settings().hotkey_play.contains('+') {
+            // e.g. Ctrl+Alt+P: the macro must not run with Ctrl+Alt held
+            for _ in 0..60 {
+                if ![0x10, 0x11, 0x12, 0x5B, 0x5C].iter().any(|v| win::key_down_now(*v)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let (actions, pb) = self.current.lock().unwrap().clone();
         let rows = (0..actions.len() as i64).collect();
         if let Err(e) = self.play(actions, rows, pb, true) {
             self.toast("error", &e);
             if source != Source::Ui && !self.main_visible() {
                 // tell the user even though the window is hidden
-                self.indicator("error", "Can't play", &e);
-                let me = core().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(2500));
-                    if !me.engine.is_running() && *me.rec.lock().unwrap() == RecState::Idle {
-                        me.hide_indicator();
-                    }
-                });
+                self.notice("error", "Can't play", &e);
             }
         }
     }
@@ -290,8 +347,9 @@ impl Core {
                 self.hide_indicator();
                 let _ = self.app.emit_to("main", "engine-finished", &reason);
                 if self.hidden_by_us.swap(false, Ordering::SeqCst) && self.settings().restore_after_play {
-                    self.show_main();
+                    self.restore_main();
                 }
+                self.report_blocked();
                 self.update_tray();
             }
         }
@@ -318,7 +376,9 @@ impl Core {
         let (state, step, it, total) = *self.play_state.lock().unwrap();
         let run = if total > 0 { format!("Run {it} of {total}") } else { format!("Run {it}") };
         let detail = if step >= 0 { format!("Step {}  ·  {run}", step + 1) } else { run };
-        if state == "paused" {
+        if self.blocked.load(Ordering::SeqCst) {
+            self.indicator("error", "This app runs as administrator", "Restart LazyPhi as admin");
+        } else if state == "paused" {
             self.indicator("pause", "Paused", &detail);
         } else {
             self.indicator("play", "Playing", &detail);
@@ -338,7 +398,7 @@ impl Core {
                 *self.rec.lock().unwrap() = RecState::Idle;
                 self.hide_indicator();
                 self.emit_rec_state();
-                self.show_main();
+                self.restore_main();
             }
             RecState::Recording => self.stop_recording(source),
         }
@@ -376,11 +436,24 @@ impl Core {
                 precision: s.rec_precision,
             });
             *me.rec.lock().unwrap() = RecState::Recording;
+            me.blocked.store(false, Ordering::SeqCst);
             me.update_tray();
+            // how often the mouse was steering a camera (for "auto" mode)
+            let (mut ticks, mut look) = (0u32, 0u32);
             while me.rec_gen.load(Ordering::SeqCst) == gen {
                 let Some((t, n)) = hooks::recording_stats() else { break };
                 let time = format!("{:02}:{:05.2}", (t / 60.0) as u32, t % 60.0);
-                me.indicator("rec", &format!("REC  {time}"), &format!("{n} events"));
+                ticks += 1;
+                look += win::mouse_look() as u32;
+                me.rec_look.store(look * 2 > ticks, Ordering::SeqCst);
+                if ticks % 5 == 0 {
+                    me.check_blocked();
+                }
+                if me.blocked.load(Ordering::SeqCst) {
+                    me.indicator("error", "This app runs as administrator", "Restart LazyPhi as admin");
+                } else {
+                    me.indicator("rec", &format!("REC  {time}"), &format!("{n} events"));
+                }
                 let _ = me.app.emit_to("main", "rec-state", json!({ "state": "recording", "seconds": t, "count": n }));
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -392,6 +465,7 @@ impl Core {
         let result = hooks::stop_recording();
         *self.rec.lock().unwrap() = RecState::Idle;
         self.hide_indicator();
+        let mut count = 0;
         if let Some((mut events, start)) = result {
             // drop the click that stopped the recording (our window / tray)
             if source != Source::Hotkey {
@@ -404,14 +478,24 @@ impl Core {
                 recorder::trim_trailing_click(&mut events, |x, y| rects.iter().any(|r| win::rect_contains(r, x, y)));
             }
             let st = self.settings();
+            let mode = match st.rec_default_mode.as_str() {
+                "auto" if self.rec_look.load(Ordering::SeqCst) => "relative",
+                "auto" => "absolute",
+                m => m,
+            };
+            count = events.len();
             let smooth = st.rec_precision == recorder::Precision::Smooth;
             let _ = self.app.emit_to("main", 
                 "rec-done",
-                json!({ "events": events, "start": [start.0, start.1], "mode": st.rec_default_mode, "smooth": smooth }),
+                json!({ "events": events, "start": [start.0, start.1], "mode": mode, "smooth": smooth }),
             );
         }
         self.emit_rec_state();
-        self.show_main();
+        self.hidden_by_us.store(false, Ordering::SeqCst);
+        if !self.restore_main() {
+            self.notice("ok", "Recording saved", &format!("{count} events"));
+        }
+        self.report_blocked();
     }
 
     fn emit_rec_state(&self) {
@@ -447,6 +531,9 @@ impl Core {
                     Action::Pause => self.engine.toggle_pause(),
                     Action::Record => self.toggle_record(Source::Hotkey),
                 }
+            }
+            HookMsg::CaptureProgress(combo) => {
+                let _ = self.app.emit_to("main", "capture-progress", combo);
             }
             HookMsg::Captured(combo) => {
                 if let Some(tx) = self.capture_waiter.lock().unwrap().take() {
@@ -490,6 +577,7 @@ fn set_settings(settings: Settings) -> Vec<Value> {
         let _ = w.set_always_on_top(settings.always_on_top);
     }
     c.engine.set_failsafe(settings.failsafe);
+    c.engine.set_game_input(settings.game_input);
     *c.settings.lock().unwrap() = settings;
     let st = c.apply_hotkeys();
     c.update_tray();
@@ -524,7 +612,6 @@ fn toggle_pause() {
 #[tauri::command]
 fn toggle_record() {
     let c = core();
-    c.rec_source_ui.store(true, Ordering::SeqCst);
     c.toggle_record(Source::Ui);
 }
 
@@ -615,6 +702,79 @@ fn rehook() {
 }
 
 #[tauri::command]
+fn app_info() -> Value {
+    json!({
+        "version": core().app.package_info().version.to_string(),
+        "admin": win::is_elevated(),
+        "file": core().initial_file.lock().unwrap().take(),
+    })
+}
+
+fn exit_for_restart() {
+    let c = core();
+    c.engine.stop();
+    c.engine.sim().release_all();
+    c.app.exit(0);
+}
+
+/// Restart with administrator rights. False if the user said no.
+#[tauri::command]
+async fn restart_as_admin(open: Option<String>) -> bool {
+    let ok = tauri::async_runtime::spawn_blocking(move || {
+        std::env::current_exe().is_ok_and(|exe| win::relaunch(&exe, true, open.as_deref()))
+    })
+    .await
+    .unwrap_or(false);
+    if ok {
+        exit_for_restart();
+    }
+    ok
+}
+
+/// Version number of a newer release, if there is one.
+#[tauri::command]
+async fn check_update() -> Result<Option<String>, String> {
+    let current = core().app.package_info().version.to_string();
+    let found = tauri::async_runtime::spawn_blocking(move || updater::check(updater::RELEASES, &current))
+        .await
+        .map_err(|e| e.to_string())??;
+    let version = found.as_ref().map(|r| r.version.clone());
+    *core().update.lock().unwrap() = found;
+    Ok(version)
+}
+
+/// Download the update found by `check_update`, replace this exe, restart.
+#[tauri::command]
+async fn install_update(open: Option<String>) -> Result<(), String> {
+    let c = core();
+    if c.engine.is_running() || *c.rec.lock().unwrap() != RecState::Idle {
+        return Err("Stop playing or recording first.".into());
+    }
+    let release = c.update.lock().unwrap().clone().ok_or("No update found.")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut last = 101;
+        let data = updater::download(updater::RELEASES, &release, &mut |n| {
+            let percent = n * 100 / release.size;
+            if percent != last {
+                last = percent;
+                let _ = core().app.emit_to("main", "update-progress", percent);
+            }
+        })?;
+        updater::replace_exe(&exe, &data)?;
+        if !win::relaunch(&exe, false, open.as_deref()) {
+            updater::restore_exe(&exe);
+            return Err("The new version could not be started, so the old one was kept.".to_string());
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    exit_for_restart();
+    Ok(())
+}
+
+#[tauri::command]
 fn move_cursor(x: i32, y: i32) {
     win::set_cursor_pos(x, y);
 }
@@ -644,7 +804,47 @@ fn quit_app(app: AppHandle) {
 
 // ===================================================================== run
 
+#[derive(Default)]
+struct Args {
+    /// Process to wait for before starting (restart / update).
+    wait: Option<u32>,
+    open: Option<String>,
+}
+
+fn parse_args() -> Args {
+    let mut out = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--wait" => out.wait = it.next().and_then(|p| p.parse().ok()),
+            "--open" => out.open = it.next(),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// "Always run as administrator": restart elevated before anything else
+/// starts. True if this process should exit.
+fn elevate_at_start(args: &Args) -> bool {
+    let Some(dir) = std::env::var_os("APPDATA") else { return false };
+    let path = PathBuf::from(dir).join("com.lazyphi.app").join("settings.json");
+    Settings::load(&path).run_as_admin
+        && !win::is_elevated()
+        && std::env::current_exe().is_ok_and(|exe| win::relaunch(&exe, true, args.open.as_deref()))
+}
+
 pub fn run() {
+    let args = parse_args();
+    if let Some(pid) = args.wait {
+        win::wait_for_exit(pid, 15_000);
+    }
+    if elevate_at_start(&args) {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        updater::clean_up(&exe);
+    }
     win::enable_dpi_awareness();
     let timer = win::HighResTimer::new();
     // Start the input hooks before the GUI exists, so the hook thread is
@@ -654,6 +854,8 @@ pub fn run() {
     let hook_rx = Mutex::new(Some(hook_rx));
 
     tauri::Builder::default()
+        // Required for the keyboard hook, see hooks.rs.
+        .device_event_filter(DeviceEventFilter::Always)
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
             if let Some(c) = CORE.get() {
                 c.show_main();
@@ -677,11 +879,16 @@ pub fn run() {
                 current: Mutex::new((Vec::new(), Playback::default())),
                 rec: Mutex::new(RecState::Idle),
                 rec_gen: AtomicU64::new(0),
-                rec_source_ui: AtomicBool::new(false),
+                rec_look: AtomicBool::new(false),
                 hidden_by_us: AtomicBool::new(false),
                 play_state: Mutex::new(("idle", -1, 0, 0)),
                 ui_dirty: AtomicBool::new(false),
                 main_hwnd: AtomicIsize::new(0),
+                indicator_hwnd: AtomicIsize::new(0),
+                blocked: AtomicBool::new(false),
+                indicator_gen: AtomicU64::new(0),
+                update: Mutex::new(None),
+                initial_file: Mutex::new(args.open.clone()),
                 indicator_shown: AtomicBool::new(false),
                 capture_waiter: Mutex::new(None),
                 tray: Mutex::new(None),
@@ -690,6 +897,13 @@ pub fn run() {
             let _ = CORE.set(shared.clone());
             if let Some(h) = shared.main_window().and_then(|w| w.hwnd().ok()) {
                 shared.main_hwnd.store(h.0 as isize, Ordering::Relaxed);
+            }
+
+            if let Some(w) = app.get_webview_window("indicator") {
+                let _ = w.set_ignore_cursor_events(true);
+                if let Ok(h) = w.hwnd() {
+                    shared.indicator_hwnd.store(h.0 as isize, Ordering::Relaxed);
+                }
             }
 
             // hooks + dispatcher thread (hotkeys work no matter what the UI does)
@@ -788,9 +1002,16 @@ pub fn run() {
 
             // step / iteration updates for the window and the status pill
             let tc = shared.clone();
-            std::thread::Builder::new().name("lazyphi-ui".into()).spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(50));
-                tc.ui_tick();
+            std::thread::Builder::new().name("lazyphi-ui".into()).spawn(move || {
+                let mut n = 0u32;
+                loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    n = n.wrapping_add(1);
+                    if n % 10 == 0 && tc.engine.is_running() {
+                        tc.check_blocked();
+                    }
+                    tc.ui_tick();
+                }
             })?;
             Ok(())
         })
@@ -820,6 +1041,10 @@ pub fn run() {
             set_key_monitor,
             pick_color,
             rehook,
+            app_info,
+            restart_as_admin,
+            check_update,
+            install_update,
             open_url,
             move_cursor,
             read_file,

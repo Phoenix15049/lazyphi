@@ -8,6 +8,7 @@ import {
 } from "./lib/store";
 import TitleBar from "./components/TitleBar.vue";
 import Transport from "./components/Transport.vue";
+import UpdateBar from "./components/UpdateBar.vue";
 import StepList from "./components/StepList.vue";
 import BottomBar from "./components/BottomBar.vue";
 import StatusBar from "./components/StatusBar.vue";
@@ -100,6 +101,7 @@ function onKey(e: KeyboardEvent) {
     <TitleBar />
     <template v-if="ready">
       <Transport />
+      <UpdateBar />
       <StepList />
       <BottomBar />
     </template>

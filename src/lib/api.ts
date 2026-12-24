@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Action, Playback } from "./specs";
 
 export interface Settings {
+  version: number;
   hotkey_play: string;
   hotkey_pause: string;
   hotkey_record: string;
@@ -20,6 +21,10 @@ export interface Settings {
   rec_keys: boolean;
   rec_precision: "high" | "balanced" | "smooth";
   rec_default_mode: string;
+  game_input: boolean;
+  play_delay_s: number;
+  run_as_admin: boolean;
+  check_updates: boolean;
   always_on_top: boolean;
   onboarded: boolean;
   recent_files: string[];
@@ -62,6 +67,10 @@ export const api = {
   moveCursor: (x: number, y: number) => invoke("move_cursor", { x, y }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
   writeFile: (path: string, contents: string) => invoke<void>("write_file", { path, contents }),
+  appInfo: () => invoke<{ version: string; admin: boolean; file: string | null }>("app_info"),
+  restartAsAdmin: (open: string | null) => invoke<boolean>("restart_as_admin", { open }),
+  checkUpdate: () => invoke<string | null>("check_update"),
+  installUpdate: (open: string | null) => invoke<void>("install_update", { open }),
   minimize: () => invoke("window_minimize"),
   quit: () => invoke("quit_app"),
 };
